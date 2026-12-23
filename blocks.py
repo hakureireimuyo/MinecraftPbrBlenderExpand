@@ -1,63 +1,212 @@
-"""Block lifecycle and resolution validation."""
+"""Roster-only block bindings and direct publishing to the game SQLite resource database."""
 import traceback
 
 import bpy
 
+from . import db
 from .records import (
     FACE_SLOTS,
-    same_struct,
-    set_by_name,
     active_block,
     active_set,
-    unique_block_name,
-    unique_set_name,
+    block_id_of,
+    game_db_abs,
+    is_block_bound,
+    library_db_abs,
+    same_struct,
+    set_by_name,
 )
 from .preview import apply_active_set, apply_block_preview
-from .texture_sets import create_set
 from .studio import ensure_studio
 
 
+_ROSTER_GUARD = False
 _BLOCK_VALIDATION_GUARD = False
 _BLOCK_MODE_GUARD = False
 
 
+def recompute_block_resolution(scene, block) -> int:
+    if block is None:
+        return 0
+    if block.show_faces:
+        for face in FACE_SLOTS:
+            face_set = set_by_name(scene, getattr(block, f"{face}_set", ""))
+            if face_set is not None:
+                block.resolution = int(face_set.resolution)
+                return block.resolution
+    else:
+        all_set = set_by_name(scene, block.all_set)
+        if all_set is not None:
+            block.resolution = int(all_set.resolution)
+            return block.resolution
+    block.resolution = 0
+    return 0
+
+
+def recompute_all_block_resolutions(scene) -> None:
+    global _ROSTER_GUARD
+    prev = _ROSTER_GUARD
+    _ROSTER_GUARD = True
+    try:
+        for block in scene.mc_pbr_blocks:
+            recompute_block_resolution(scene, block)
+    finally:
+        _ROSTER_GUARD = prev
+
+
+def _scene_blocks_payload(scene) -> list[dict]:
+    result = []
+    for block in scene.mc_pbr_blocks:
+        bid = block_id_of(block)
+        if not bid:
+            continue
+        result.append(
+            {
+                "id": bid,
+                "mode": "faces" if block.show_faces else "all",
+                "all": (block.all_set or "").strip(),
+                "faces": {
+                    face: (getattr(block, f"{face}_set", "") or "").strip()
+                    for face in FACE_SLOTS
+                },
+            }
+        )
+    return result
+
+
+def save_draft_roster(scene) -> None:
+    if _ROSTER_GUARD or scene is None or len(scene.mc_pbr_blocks) == 0:
+        return
+    try:
+        db.save_draft_bindings(library_db_abs(scene), _scene_blocks_payload(scene))
+    except Exception:
+        traceback.print_exc()
+
+
+def replace_material_references(scene, old_name: str, new_name: str) -> bool:
+    global _ROSTER_GUARD
+    prev = _ROSTER_GUARD
+    _ROSTER_GUARD = True
+    changed = False
+    try:
+        for block in scene.mc_pbr_blocks:
+            if block.all_set == old_name:
+                block.all_set = new_name
+                changed = True
+            for face in FACE_SLOTS:
+                attr = f"{face}_set"
+                if getattr(block, attr, "") == old_name:
+                    setattr(block, attr, new_name)
+                    changed = True
+    finally:
+        _ROSTER_GUARD = prev
+    return changed
+
+
+def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
+    """Load official block identities solely from `materials.sqlite` (no custom blocks allowed)."""
+    global _ROSTER_GUARD
+    if scene is None:
+        return False, "没有活动场景"
+
+    game_path = game_db_abs(scene)
+    lib_path = library_db_abs(scene)
+    ok, err, entries = db.load_merged_roster(game_path, lib_path, prefer_game=prefer_game)
+
+    current = active_block(scene)
+    prev_id = block_id_of(current)
+
+    _ROSTER_GUARD = True
+    try:
+        scene.mc_pbr_blocks.clear()
+        selected = 0
+        if ok:
+            for entry in entries:
+                b = scene.mc_pbr_blocks.add()
+                bid = entry["id"]
+                b.block_id = bid
+                b.name = bid
+                b.show_faces = entry["mode"] == "faces"
+                b.all_set = entry["all"]
+                faces = entry["faces"]
+                for face in FACE_SLOTS:
+                    setattr(b, f"{face}_set", faces.get(face, ""))
+                recompute_block_resolution(scene, b)
+                if bid == prev_id:
+                    selected = len(scene.mc_pbr_blocks) - 1
+        scene.mc_pbr_active_block_index = (
+            min(selected, len(scene.mc_pbr_blocks) - 1) if len(scene.mc_pbr_blocks) > 0 else 0
+        )
+    finally:
+        _ROSTER_GUARD = False
+
+    apply_block_preview(scene)
+    if not ok:
+        scene.mc_pbr_status = err
+        return False, err
+
+    bound = sum(1 for b in scene.mc_pbr_blocks if is_block_bound(b))
+    msg = f"已从游戏资源库加载 {len(scene.mc_pbr_blocks)} 个方块（已配对 {bound}）"
+    scene.mc_pbr_status = msg
+    return True, msg
+
+
+def publish_game_db(scene) -> tuple[bool, str]:
+    """Flush in-memory textures to `library.sqlite` and atomically publish bound materials to `materials.sqlite`."""
+    from .texture_sets import save_library
+
+    if scene is None:
+        return False, "没有活动场景"
+    save_library(scene)
+    ok, msg = db.publish_to_game_db(
+        library_db_abs(scene),
+        game_db_abs(scene),
+        _scene_blocks_payload(scene),
+    )
+    scene.mc_pbr_status = msg
+    if ok:
+        load_roster(scene, prefer_game=True)
+        scene.mc_pbr_status = msg
+    return ok, msg
+
+
 def validate_block_resolution(scene, block):
-    """All faces of one block must share one resolution. Clear mismatches."""
+    """All assigned faces of one block must share one resolution."""
     global _BLOCK_VALIDATION_GUARD
-    if _BLOCK_VALIDATION_GUARD:
+    if _BLOCK_VALIDATION_GUARD or _ROSTER_GUARD:
         return
     _BLOCK_VALIDATION_GUARD = True
     try:
-        if block.show_faces:
-            base = int(block.resolution or 0)
-        else:
+        base = 0
+        if not block.show_faces:
             all_set = set_by_name(scene, block.all_set)
-            base = int(all_set.resolution) if all_set is not None else int(block.resolution or 0)
-        if base <= 0:
-            for face in FACE_SLOTS:
-                face_set = set_by_name(scene, getattr(block, "{}_set".format(face), ""))
-                if face_set is not None:
-                    base = int(face_set.resolution)
-                    break
+            base = int(all_set.resolution) if all_set is not None else 0
+        else:
+            prev_res = int(block.resolution or 0)
+            assigned = [
+                set_by_name(scene, getattr(block, f"{face}_set", ""))
+                for face in FACE_SLOTS
+            ]
+            valid_res = [int(s.resolution) for s in assigned if s is not None]
+            if prev_res in valid_res:
+                base = prev_res
+            elif valid_res:
+                base = valid_res[0]
         block.resolution = max(0, base)
-        if base <= 0:
+        if base <= 0 or not block.show_faces:
             return
-        if block.show_faces:
-            for face in FACE_SLOTS:
-                attr = "{}_set".format(face)
-                face_set = set_by_name(scene, getattr(block, attr, ""))
-                if face_set is not None and int(face_set.resolution) != base:
-                    setattr(block, attr, "")
-                    scene.mc_pbr_status = (
-                        "分辨率不一致：{0} 面已清空（方块要求 {1}px）".format(face, base)
-                    )
+        for face in FACE_SLOTS:
+            attr = f"{face}_set"
+            face_set = set_by_name(scene, getattr(block, attr, ""))
+            if face_set is not None and int(face_set.resolution) != base:
+                setattr(block, attr, "")
+                scene.mc_pbr_status = f"分辨率不一致：{face} 面已清空（方块当前为 {base}px）"
     finally:
         _BLOCK_VALIDATION_GUARD = False
 
 
 def on_block_show_faces_changed(block_item):
     global _BLOCK_MODE_GUARD
-    if _BLOCK_MODE_GUARD:
+    if _BLOCK_MODE_GUARD or _ROSTER_GUARD:
         return
     _BLOCK_MODE_GUARD = True
     try:
@@ -68,16 +217,17 @@ def on_block_show_faces_changed(block_item):
                 if block.show_faces:
                     if block.all_set:
                         for face in FACE_SLOTS:
-                            attr = "{}_set".format(face)
+                            attr = f"{face}_set"
                             if not getattr(block, attr, ""):
                                 setattr(block, attr, block.all_set)
                 elif not block.all_set:
                     for face in FACE_SLOTS:
-                        value = getattr(block, "{}_set".format(face), "")
+                        value = getattr(block, f"{face}_set", "")
                         if value:
                             block.all_set = value
                             break
                 validate_block_resolution(scene, block)
+                save_draft_roster(scene)
                 if int(scene.mc_pbr_active_block_index) == index:
                     apply_block_preview(scene)
                 return
@@ -86,13 +236,14 @@ def on_block_show_faces_changed(block_item):
 
 
 def on_block_face_changed(block_item):
-    if _BLOCK_MODE_GUARD:
+    if _BLOCK_MODE_GUARD or _BLOCK_VALIDATION_GUARD or _ROSTER_GUARD:
         return
     try:
         for scene in bpy.data.scenes:
             for index, block in enumerate(scene.mc_pbr_blocks):
                 if same_struct(block, block_item):
                     validate_block_resolution(scene, block)
+                    save_draft_roster(scene)
                     if int(scene.mc_pbr_active_block_index) == index:
                         apply_block_preview(scene)
                     return
@@ -100,69 +251,86 @@ def on_block_face_changed(block_item):
         traceback.print_exc()
 
 
-def create_block(scene, name: str):
-    ensure_studio(scene)
-    block = scene.mc_pbr_blocks.add()
-    block.name = unique_block_name(scene, name)
-    active = active_set(scene)
-    if active is not None:
-        block.resolution = int(active.resolution)
-        block.all_set = active.name
-    scene.mc_pbr_active_block_index = len(scene.mc_pbr_blocks) - 1
-    validate_block_resolution(scene, block)
-    apply_block_preview(scene)
-    scene.mc_pbr_status = "Created block {:s}".format(block.name)
-    return block
+def create_material_for_active_block(scene, name: str = "", resolution: int = 16):
+    """Create a material in `library.sqlite` and bind it directly to the selected game block."""
+    global _BLOCK_MODE_GUARD
+    from .texture_sets import create_set
 
-
-def create_block_with_material(scene, name: str, resolution: int = 32):
+    block = active_block(scene)
+    if block is None:
+        return None
     ensure_studio(scene)
-    block_name = unique_block_name(scene, name)
-    material_name = unique_set_name(scene, "{:s}_mat".format(block_name))
-    item = create_set(scene, material_name, resolution)
-    block = scene.mc_pbr_blocks.add()
-    block.name = block_name
-    block.resolution = int(item.resolution)
-    block.show_faces = False
-    block.all_set = item.name
-    scene.mc_pbr_active_block_index = len(scene.mc_pbr_blocks) - 1
-    scene.mc_pbr_active_index = [s.name for s in scene.mc_pbr_sets].index(item.name)
-    validate_block_resolution(scene, block)
+    bid = block_id_of(block)
+    base_name = (name or "").strip() or bid or "material"
+    item = create_set(scene, base_name, resolution)
+    _BLOCK_MODE_GUARD = True
+    try:
+        if block.show_faces:
+            if block.resolution and block.resolution != int(item.resolution):
+                for face in FACE_SLOTS:
+                    setattr(block, f"{face}_set", item.name)
+            else:
+                filled = False
+                for face in FACE_SLOTS:
+                    attr = f"{face}_set"
+                    if not getattr(block, attr, ""):
+                        setattr(block, attr, item.name)
+                        filled = True
+                if not filled:
+                    for face in FACE_SLOTS:
+                        setattr(block, f"{face}_set", item.name)
+        else:
+            block.all_set = item.name
+        validate_block_resolution(scene, block)
+    finally:
+        _BLOCK_MODE_GUARD = False
+    save_draft_roster(scene)
     apply_active_set(scene)
-    scene.mc_pbr_status = "Created block {:s} + material {:s}".format(block.name, item.name)
-    return block
+    scene.mc_pbr_status = f"已为方块 {bid} 创建并绑定材质 {item.name}"
+    return item
 
 
-def delete_block(scene, index=None):
+def clear_block_bindings(scene, index=None) -> bool:
+    global _BLOCK_MODE_GUARD
     if len(scene.mc_pbr_blocks) == 0:
         return False
     if index is None:
         index = int(scene.mc_pbr_active_block_index)
-    index = max(0, min(index, len(scene.mc_pbr_blocks) - 1))
-    scene.mc_pbr_blocks.remove(index)
-    if len(scene.mc_pbr_blocks) == 0:
-        scene.mc_pbr_active_block_index = 0
-    else:
-        scene.mc_pbr_active_block_index = min(index, len(scene.mc_pbr_blocks) - 1)
+    if not (0 <= index < len(scene.mc_pbr_blocks)):
+        return False
+    block = scene.mc_pbr_blocks[index]
+    _BLOCK_MODE_GUARD = True
+    try:
+        block.show_faces = False
+        block.all_set = ""
+        for face in FACE_SLOTS:
+            setattr(block, f"{face}_set", "")
+        block.resolution = 0
+    finally:
+        _BLOCK_MODE_GUARD = False
+    save_draft_roster(scene)
     apply_block_preview(scene)
-    scene.mc_pbr_status = "Deleted block at index {:d}".format(index)
+    scene.mc_pbr_status = f"已清空方块 {block_id_of(block)} 的材质配对"
     return True
 
 
-def clear_block_face(scene, face: str):
+def clear_block_face(scene, face: str) -> bool:
     block = active_block(scene)
     if block is None or face not in FACE_SLOTS:
         return False
-    setattr(block, "{}_set".format(face), "")
+    setattr(block, f"{face}_set", "")
+    validate_block_resolution(scene, block)
+    save_draft_roster(scene)
     apply_block_preview(scene)
     return True
 
 
-def block_all_from_active(scene):
+def block_all_from_active(scene) -> bool:
     block = active_block(scene)
     active = active_set(scene)
     if block is None or active is None:
         return False
     block.all_set = active.name
+    save_draft_roster(scene)
     apply_block_preview(scene)
     return True

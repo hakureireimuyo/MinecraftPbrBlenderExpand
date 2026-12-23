@@ -1,35 +1,30 @@
-"""Texture set lifecycle, recovery and RNA updates."""
+"""SQLite-backed texture set asset library lifecycle and pure in-memory painting management."""
 import os
 import traceback
 
 import bpy
 import numpy as np
 
-from . import channels
+from . import channels, db
 from .records import (
     BLOCK_FACE_ATTRS,
     FACE_SLOTS,
-    channel_enabled,
-    same_struct,
-    source_dir_has_files,
-    source_dir_rel,
-    textures_root_abs,
     active_set,
+    channel_enabled,
+    library_db_abs,
     safe_filename,
-    unique_block_name,
+    same_struct,
     unique_set_name,
 )
 from .images import (
     channel_array,
-    create_external_image,
-    load_or_reuse_image,
+    create_or_update_memory_image,
     normal_from_height,
     read_pixels,
     resize_nearest,
     write_pixels,
-    save_image_file,
 )
-from .materials import update_normal_strength_nodes, build_set_material
+from .materials import build_set_material, update_normal_strength_nodes
 from .preview import (
     apply_active_set,
     apply_block_preview,
@@ -40,59 +35,140 @@ from .preview import (
 _SUPPRESS_CALLBACKS = False
 
 
-def _recover_sets_from_sources(scene) -> int:
-    """Rebuild set records from textures_src/<set>/<channel>.png after a reload."""
-    root = textures_root_abs()
-    if not os.path.isdir(root):
+def is_suppressing_callbacks() -> bool:
+    return _SUPPRESS_CALLBACKS
+
+
+def _serialize_item_for_db(item) -> dict:
+    size = max(8, int(item.resolution or 32))
+    mask = db.mask_from_set(item)
+    enabled = db.enabled_keys_from_mask(mask)
+    arrays = {}
+    for key in channels.CHANNEL_KEYS:
+        if key not in enabled:
+            arrays[key] = None
+            continue
+        img = getattr(item, key, None)
+        pix = read_pixels(img) if img is not None else None
+        arrays[key] = resize_nearest(pix, size) if pix is not None else channels.default_array(key, size)
+    return {
+        "name": item.name,
+        "resolution": size,
+        "normal_mode": item.normal_mode if item.normal_mode in {"HEIGHT", "IMAGE"} else "HEIGHT",
+        "normal_strength": float(item.normal_strength),
+        "enabled_mask": mask,
+        "channels": db.encode_authoring_channels(size, enabled, arrays),
+    }
+
+
+def save_library(scene) -> int:
+    """Flush all in-memory painted channels of every texture set into `library.sqlite`."""
+    if scene is None:
         return 0
-    recovered = 0
-    for entry in sorted(os.listdir(root)):
-        dir_path = os.path.join(root, entry)
-        if not os.path.isdir(dir_path):
-            continue
-        albedo_path = os.path.join(dir_path, channels.FILE_NAMES["albedo"])
-        if not os.path.isfile(albedo_path):
-            continue
-        if any(item.name == safe_filename(entry) for item in scene.mc_pbr_sets):
-            continue
+    lib_path = library_db_abs(scene)
+    if len(scene.mc_pbr_sets) == 0 and not os.path.isfile(lib_path):
+        return 0
+    records = [_serialize_item_for_db(item) for item in scene.mc_pbr_sets]
+    db.save_library_materials(lib_path, records)
+    return len(records)
 
-        albedo = load_or_reuse_image(albedo_path, "albedo", entry)
-        if albedo is None or albedo.size[0] <= 0:
-            continue
-        item = scene.mc_pbr_sets.add()
-        item.name = unique_set_name(scene, entry)
-        item.resolution = int(albedo.size[0])
-        item.source_dir = bpy.path.relpath(dir_path) + "/"
-        item.normal_mode = "HEIGHT"
-        item.normal_strength = 1.0
-        item.albedo = albedo
-        for key in channels.CHANNEL_KEYS:
-            if key == "albedo":
-                continue
-            path = os.path.join(dir_path, channels.FILE_NAMES[key])
-            if os.path.isfile(path):
-                setattr(item, key, load_or_reuse_image(path, key, entry))
-                setattr(item, "use_{:s}".format(key), True)
-            else:
-                setattr(item, "use_{:s}".format(key), False)
 
-        material = None
-        if recovered == 0:
-            material = bpy.data.materials.get("MC_Preview")
-        if material is None:
-            material = build_set_material(item)
-        else:
-            item.material = material
+def save_all_libraries() -> int:
+    total = 0
+    for scene in bpy.data.scenes:
+        try:
+            total += save_library(scene)
+        except Exception:
+            traceback.print_exc()
+    return total
+
+
+def _remove_unused_set_datablocks(scene, old_materials, old_images) -> None:
+    for mat in old_materials:
+        if mat is not None and not any(item.material == mat for item in scene.mc_pbr_sets):
+            try:
+                bpy.data.materials.remove(mat)
+            except Exception:
+                pass
+    for img in old_images:
+        if img is None:
+            continue
+        if any(getattr(item, k, None) == img for item in scene.mc_pbr_sets for k in channels.CHANNEL_KEYS):
+            continue
+        try:
+            img.use_fake_user = False
+            if img.users == 0:
+                bpy.data.images.remove(img)
+        except Exception:
+            pass
+
+
+def load_library(scene) -> int:
+    """Rebuild `scene.mc_pbr_sets` purely from `library.sqlite` into in-memory Blender images."""
+    global _SUPPRESS_CALLBACKS
+    if scene is None:
+        return 0
+    lib_path = library_db_abs(scene)
+    prev = active_set(scene)
+    prev_name = prev.name if prev is not None else ""
+
+    old_materials = [item.material for item in scene.mc_pbr_sets]
+    old_images = [
+        getattr(item, key, None)
+        for item in scene.mc_pbr_sets
+        for key in channels.CHANNEL_KEYS
+    ]
+
+    records = db.load_library_materials(lib_path) if os.path.isfile(lib_path) else []
+
+    _SUPPRESS_CALLBACKS = True
+    try:
+        scene.mc_pbr_sets.clear()
+        for rec in records:
+            res = int(rec["resolution"])
+            item = scene.mc_pbr_sets.add()
+            item.name = unique_set_name(scene, rec["name"])
+            item.resolution = res
+            item.normal_mode = rec["normal_mode"] if rec["normal_mode"] in {"HEIGHT", "IMAGE"} else "HEIGHT"
+            item.normal_strength = max(0.0, min(10.0, float(rec["normal_strength"])))
+            enabled = db.enabled_keys_from_mask(rec["enabled_mask"])
+            arrays = db.decode_authoring_arrays(res, rec["channels"])
+            for key in channels.CHANNEL_KEYS:
+                if key in enabled:
+                    img = create_or_update_memory_image(item.name, key, arrays[key])
+                    setattr(item, key, img)
+                    if key != "albedo":
+                        setattr(item, f"use_{key}", True)
+                else:
+                    setattr(item, key, None)
+                    if key != "albedo":
+                        setattr(item, f"use_{key}", False)
             build_set_material(item, force=True)
-        recovered += 1
 
-    if recovered and len(scene.mc_pbr_blocks) == 0:
-        first = scene.mc_pbr_sets[0]
-        block = scene.mc_pbr_blocks.add()
-        block.name = unique_block_name(scene, first.name)
-        block.resolution = int(first.resolution)
-        block.all_set = first.name
-    return recovered
+        if len(scene.mc_pbr_sets) > 0:
+            idx = next(
+                (i for i, s in enumerate(scene.mc_pbr_sets) if s.name == prev_name),
+                0,
+            )
+            scene.mc_pbr_active_index = idx
+        else:
+            scene.mc_pbr_active_index = 0
+    finally:
+        _SUPPRESS_CALLBACKS = False
+
+    _remove_unused_set_datablocks(scene, old_materials, old_images)
+    from . import blocks
+
+    blocks.recompute_all_block_resolutions(scene)
+    apply_active_set(scene)
+    return len(scene.mc_pbr_sets)
+
+
+def ensure_current_set(scene):
+    lib_path = library_db_abs(scene)
+    if os.path.isfile(lib_path):
+        load_library(scene)
+    return active_set(scene)
 
 
 def on_set_normal_changed(item):
@@ -102,9 +178,8 @@ def on_set_normal_changed(item):
         for scene in bpy.data.scenes:
             for index, existing in enumerate(scene.mc_pbr_sets):
                 if same_struct(existing, item):
+                    save_library(scene)
                     if int(scene.mc_pbr_active_index) == index:
-                        # normal_strength drags should not rebuild the node tree;
-                        # only mode changes (graph mismatch) need a full rebuild.
                         if update_normal_strength_nodes(item):
                             return
                         build_set_material(item, force=True)
@@ -116,7 +191,7 @@ def on_set_normal_changed(item):
 
 
 def on_channel_usage_changed(item):
-    """Enable/disable a source map; create a default image when turning it on."""
+    """Enable/disable an authoring channel; allocate an in-memory image when turning on."""
     if _SUPPRESS_CALLBACKS:
         return
     try:
@@ -131,7 +206,8 @@ def on_channel_usage_changed(item):
                     if getattr(item, key, None) is not None:
                         continue
                     array = channels.default_array(key, size)
-                    setattr(item, key, create_external_image(item, key, array))
+                    setattr(item, key, create_or_update_memory_image(item.name, key, array))
+                save_library(scene)
                 if int(scene.mc_pbr_active_index) == index:
                     build_set_material(item, force=True)
                     apply_active_set(scene)
@@ -141,90 +217,27 @@ def on_channel_usage_changed(item):
         traceback.print_exc()
 
 
-def ensure_current_set(scene):
-    global _SUPPRESS_CALLBACKS
-    if len(scene.mc_pbr_sets) > 0:
-        return active_set(scene)
-
-    legacy_images = {
-        key: bpy.data.images.get(name)
-        for key, name in channels.LEGACY_IMAGE_NAMES.items()
-    }
-    item = None
-    if any(legacy_images.values()):
-        item = scene.mc_pbr_sets.add()
-        item.name = unique_set_name(scene, "stone")
-        albedo = legacy_images.get("albedo")
-        if albedo is not None and albedo.size[0] > 0:
-            item.resolution = int(albedo.size[0])
-        item.source_dir = source_dir_rel(item.name)
-        try:
-            os.makedirs(bpy.path.abspath(item.source_dir), exist_ok=True)
-        except OSError:
-            pass
-        _SUPPRESS_CALLBACKS = True
-        try:
-            for key, image in legacy_images.items():
-                setattr(item, key, image)
-                setattr(item, "use_{:s}".format(key), True)
-        finally:
-            _SUPPRESS_CALLBACKS = False
-        item.material = bpy.data.materials.get("MC_Preview")
-        if item.material is None:
-            build_set_material(item)
-        else:
-            # Rebuild the old graph with the current height-first structure.
-            build_set_material(item, force=True)
-
-        if len(scene.mc_pbr_blocks) == 0:
-            block = scene.mc_pbr_blocks.add()
-            block.name = item.name
-            block.resolution = int(item.resolution)
-            block.all_set = item.name
-    else:
-        _SUPPRESS_CALLBACKS = True
-        try:
-            recovered = _recover_sets_from_sources(scene)
-        finally:
-            _SUPPRESS_CALLBACKS = False
-        if not recovered:
-            return None
-        item = active_set(scene)
-
-    scene.mc_pbr_active_index = 0
-    scene.mc_pbr_active_block_index = 0
-    apply_active_set(scene)
-    return item
-
-
-def create_set(scene, name: str, resolution: int = 32):
-    resolution = max(8, min(2048, int(resolution or 32)))
+def create_set(scene, name: str, resolution: int = 16):
+    if resolution not in {16, 32, 64, 128}:
+        resolution = 16
     candidate = unique_set_name(scene, name)
-    suffix = 1
-    while source_dir_has_files(candidate):
-        suffix += 1
-        candidate = unique_set_name(scene, "{:s}_{:d}".format(safe_filename(name), suffix))
 
     item = scene.mc_pbr_sets.add()
     item.name = candidate
     item.resolution = resolution
-    item.source_dir = source_dir_rel(candidate)
-    try:
-        os.makedirs(bpy.path.abspath(item.source_dir), exist_ok=True)
-    except OSError:
-        pass
 
     for key in channels.CHANNEL_KEYS:
         if not channel_enabled(item, key):
             continue
         array = channels.default_array(key, resolution)
-        setattr(item, key, create_external_image(item, key, array))
+        setattr(item, key, create_or_update_memory_image(item.name, key, array))
 
     item.material = build_set_material(item)
     scene.mc_pbr_active_index = len(scene.mc_pbr_sets) - 1
     scene.mc_pbr_last_resolution = str(resolution)
+    save_library(scene)
     apply_active_set(scene)
-    scene.mc_pbr_status = "Created {:s} ({:d}x{:d})".format(item.name, resolution, resolution)
+    scene.mc_pbr_status = f"已在资产库创建材质 {item.name} ({resolution}x{resolution})"
     return item
 
 
@@ -237,24 +250,8 @@ def rename_set(scene, index: int, new_name: str):
     if candidate == old_name:
         return item
 
-    old_dir = bpy.path.abspath(item.source_dir)
-    new_dir = os.path.join(textures_root_abs(), safe_filename(candidate))
-    moved = False
-    if os.path.isdir(old_dir) and os.path.abspath(old_dir) != os.path.abspath(new_dir):
-        try:
-            if os.path.isdir(new_dir):
-                if not os.listdir(new_dir):
-                    os.rmdir(new_dir)
-                else:
-                    raise OSError("destination source directory is not empty")
-            os.rename(old_dir, new_dir)
-            moved = True
-        except OSError:
-            moved = False
-
+    save_library(scene)
     item.name = candidate
-    if moved:
-        item.source_dir = bpy.path.relpath(new_dir) + "/"
 
     for key in channels.CHANNEL_KEYS:
         image = getattr(item, key, None)
@@ -265,27 +262,21 @@ def rename_set(scene, index: int, new_name: str):
         )
         if bpy.data.images.get(desired) is None:
             image.name = desired
-        if moved and image.filepath:
-            image.filepath = bpy.path.relpath(
-                os.path.join(new_dir, channels.FILE_NAMES[key])
-            )
 
     if item.material is not None and item.material.name.startswith("MC_Preview_"):
         desired_material = "MC_Preview_{:s}".format(safe_filename(candidate))
         if bpy.data.materials.get(desired_material) is None:
             item.material.name = desired_material
 
-    for block in scene.mc_pbr_blocks:
-        if block.all_set == old_name:
-            block.all_set = candidate
-        for face in FACE_SLOTS:
-            attr = "{}_set".format(face)
-            if getattr(block, attr, "") == old_name:
-                setattr(block, attr, candidate)
+    from . import blocks
 
+    blocks.replace_material_references(scene, old_name, candidate)
+    db.rename_library_material(library_db_abs(scene), old_name, candidate)
+    save_library(scene)
+    blocks.save_draft_roster(scene)
     apply_active_set(scene)
     apply_block_preview(scene)
-    scene.mc_pbr_status = "Renamed material {:s} -> {:s}".format(old_name, candidate)
+    scene.mc_pbr_status = f"已重命名材质 {old_name} -> {candidate}"
     return item
 
 
@@ -294,11 +285,11 @@ def duplicate_set(scene):
     source = active_set(scene)
     if source is None:
         return None
-    target = create_set(scene, "{:s}_copy".format(source.name), source.resolution)
+    target = create_set(scene, f"{source.name}_copy", int(source.resolution))
     _SUPPRESS_CALLBACKS = True
     try:
         for key in channels.CHANNEL_KEYS:
-            setattr(target, "use_{:s}".format(key), channel_enabled(source, key))
+            setattr(target, f"use_{key}", channel_enabled(source, key))
         target.normal_mode = source.normal_mode
         target.normal_strength = source.normal_strength
     finally:
@@ -308,40 +299,20 @@ def duplicate_set(scene):
         source_image = getattr(source, key, None)
         if source_image is None:
             continue
-        target_image = getattr(target, key, None)
-        if target_image is None:
-            array = channels.default_array(key, target.resolution)
-            target_image = create_external_image(target, key, array)
-            setattr(target, key, target_image)
         array = read_pixels(source_image)
         if array is None:
             continue
-        array = resize_nearest(array, target.resolution)
-        write_pixels(target_image, array)
-        save_image_file(target_image)
+        array = resize_nearest(array, int(target.resolution))
+        target_image = create_or_update_memory_image(
+            target.name, key, array, existing=getattr(target, key, None)
+        )
+        setattr(target, key, target_image)
+
     build_set_material(target, force=True)
+    save_library(scene)
     apply_active_set(scene)
-    scene.mc_pbr_status = "Duplicated {:s} -> {:s}".format(source.name, target.name)
+    scene.mc_pbr_status = f"已复制材质 {source.name} -> {target.name}"
     return target
-
-
-def _material_used_by_other_sets(scene, material) -> bool:
-    return any(item.material == material for item in scene.mc_pbr_sets)
-
-
-def _image_used_by_other_sets(scene, image) -> bool:
-    for item in scene.mc_pbr_sets:
-        for key in channels.CHANNEL_KEYS:
-            if getattr(item, key, None) == image:
-                return True
-    return False
-
-
-def _clear_block_references(scene, set_name: str):
-    for block in scene.mc_pbr_blocks:
-        for attr in BLOCK_FACE_ATTRS:
-            if getattr(block, attr, "") == set_name:
-                setattr(block, attr, "")
 
 
 def delete_set(scene, index=None):
@@ -356,75 +327,66 @@ def delete_set(scene, index=None):
     old_images = [getattr(item, key, None) for key in channels.CHANNEL_KEYS]
 
     scene.mc_pbr_sets.remove(index)
-    if len(scene.mc_pbr_sets) == 0:
-        scene.mc_pbr_active_index = 0
-    else:
-        scene.mc_pbr_active_index = min(index, len(scene.mc_pbr_sets) - 1)
+    scene.mc_pbr_active_index = (
+        0 if len(scene.mc_pbr_sets) == 0 else min(index, len(scene.mc_pbr_sets) - 1)
+    )
+    db.delete_library_material(library_db_abs(scene), deleted_name)
+
+    from . import blocks
+
+    blocks.replace_material_references(scene, deleted_name, "")
+    blocks.recompute_all_block_resolutions(scene)
+    blocks.save_draft_roster(scene)
+
     apply_active_set(scene)
-    _clear_block_references(scene, deleted_name)
     apply_block_preview(scene)
+    _remove_unused_set_datablocks(scene, [old_material], old_images)
 
-    if old_material is not None and not _material_used_by_other_sets(scene, old_material):
-        try:
-            bpy.data.materials.remove(old_material)
-        except Exception:
-            pass
-
-    for image in old_images:
-        if image is None:
-            continue
-        if _image_used_by_other_sets(scene, image):
-            continue
-        try:
-            image.use_fake_user = False
-            if image.users == 0:
-                bpy.data.images.remove(image)
-        except Exception:
-            pass
-
-    scene.mc_pbr_status = "Deleted set {:s}".format(deleted_name)
+    scene.mc_pbr_status = f"已从资产库删除材质 {deleted_name}"
     return True
 
 
 def reset_channel(scene, key: str) -> bool:
     item = active_set(scene)
-    if item is None or key not in channels.CHANNEL_KEYS:
-        return False
-    if not channel_enabled(item, key):
+    if item is None or key not in channels.CHANNEL_KEYS or not channel_enabled(item, key):
         return False
     image = getattr(item, key, None)
     if image is None:
         return False
-    array = channels.default_array(key, max(8, int(item.resolution or 32)))
+    array = channels.default_array(key, max(8, int(item.resolution or 16)))
     write_pixels(image, array)
-    save_image_file(image)
-    scene.mc_pbr_status = "Reset {:s} to default".format(key)
+    save_library(scene)
+    scene.mc_pbr_status = f"已重置通道 {key}"
     return True
 
 
-def bake_normal_from_height(scene):
+def bake_normal_from_height(scene) -> bool:
     item = active_set(scene)
     if item is None:
         return False
-    size = max(8, int(item.resolution or 32))
+    size = max(8, int(item.resolution or 16))
     height = channel_array(item, "height")[..., 0]
     strength = max(0.0, float(item.normal_strength))
-    r, g, _ = normal_from_height(height, size, strength, directx=False)
+    r, g, b = normal_from_height(height, size, strength, directx=False)
     array = np.ones((size, size, 4), dtype=np.float32)
     array[..., 0] = r
     array[..., 1] = g
-    array[..., 2] = 1.0
-    array[..., 3] = 1.0
-    image = item.normal
-    if image is None:
-        image = create_external_image(item, "normal", array)
-        item.normal = image
-    else:
-        write_pixels(image, array)
-        save_image_file(image)
+    array[..., 2] = b
+    item.normal = create_or_update_memory_image(item.name, "normal", array, existing=item.normal)
     item.use_normal = True
     item.normal_mode = "IMAGE"
+    save_library(scene)
     build_set_material(item, force=True)
     apply_active_set(scene)
-    scene.mc_pbr_status = "Baked normal from height for {:s}".format(item.name)
+    scene.mc_pbr_status = f"已从高度烘焙法线并写入资产库: {item.name}"
     return True
+
+
+def on_library_db_changed(scene):
+    if _SUPPRESS_CALLBACKS or scene is None:
+        return
+    try:
+        count = load_library(scene)
+        scene.mc_pbr_status = f"已切换资产母库: {library_db_abs(scene)}（{count} 套材质）"
+    except Exception:
+        traceback.print_exc()

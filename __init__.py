@@ -1,23 +1,25 @@
-"""MC PBR Texture Set Manager.
+"""MC PBR Texture Set Manager (v3.0 Dual-SQLite Architecture).
 
-One shared preview studio, many independent texture sets. Each set owns eight
-separate authoring images (albedo, normal, height, AO, roughness, metallic, F0,
-emissive) and a preview material. LabPBR packing happens only on export.
+Pure in-memory painting backed by two isomorphic SQLite databases:
+- `library.sqlite` (`mc_pbr_library_db`): owns all work-in-progress, unassigned,
+  and finished material binary channel blobs.
+- `materials.sqlite` (`mc_pbr_game_db`): owns the official game block roster
+  (`minecraft roster`) and receives atomically published face bindings + raw
+  binary material channels for direct runtime loading without PNG transcoding.
 """
 import traceback
 
 import bpy
 
 from . import core, props, relief, ui
-from .studio import upgrade_stack_layout
 
 bl_info = {
     "name": "MC PBR Texture Set Manager",
     "author": "Claude + user",
-    "version": (1, 9, 0),
+    "version": (3, 0, 0),
     "blender": (5, 1, 0),
     "location": "View3D > Sidebar > MC PBR",
-    "description": "Manage Minecraft PBR texture sets and blocks; paint independent channels and pack on export",
+    "description": "Paint Minecraft PBR textures in memory and sync directly via SQLite binary databases",
     "category": "Material",
 }
 
@@ -41,9 +43,7 @@ def _auto_setup():
     scene = _active_scene()
     if scene is None:
         return False
-    upgrade_stack_layout(scene)
-    core.ensure_current_set(scene)
-    core.apply_active_set(scene)
+    core.setup_scene(scene)
     return True
 
 
@@ -52,7 +52,7 @@ def _auto_setup_timer():
         _auto_setup()
     except Exception:
         traceback.print_exc()
-    return None  # run once
+    return None
 
 
 def register():
@@ -61,9 +61,6 @@ def register():
     core.register_handlers()
     relief.register()
 
-    # Enabling an add-on can happen inside a restricted context where
-    # bpy.context.scene is unavailable. Try data scenes first; if even that is
-    # not ready, defer one setup pass to a timer. Never make enabling fatal.
     try:
         if not _auto_setup():
             bpy.app.timers.register(_auto_setup_timer, first_interval=0.25)

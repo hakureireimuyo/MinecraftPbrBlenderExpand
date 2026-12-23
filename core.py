@@ -1,20 +1,20 @@
-"""Compatibility entry points for the MC PBR manager."""
+"""Unified entry points for the dual-SQLite MC PBR manager."""
 from .records import (
     FACE_SLOTS,
     BLOCK_FACE_ATTRS,
     BLOCK_FACE_LABELS,
     safe_filename,
-    export_root_abs,
+    library_db_abs,
+    game_db_abs,
+    upgrade_project_paths,
     unique_set_name,
-    unique_block_name,
     active_set,
     active_block,
     active_channel_key,
-)
-from .images import (
-    save_image_file,
-    save_sources,
-    save_all_sources,
+    block_id_of,
+    is_block_bound,
+    block_binding_summary,
+    material_use_count,
 )
 from .materials import build_set_material
 from .preview import (
@@ -32,6 +32,10 @@ from .preview import (
 from .texture_sets import (
     on_set_normal_changed,
     on_channel_usage_changed,
+    on_library_db_changed,
+    load_library,
+    save_library,
+    save_all_libraries,
     ensure_current_set,
     create_set,
     rename_set,
@@ -41,24 +45,21 @@ from .texture_sets import (
     bake_normal_from_height,
 )
 from .blocks import (
+    recompute_block_resolution,
+    recompute_all_block_resolutions,
+    save_draft_roster,
+    load_roster,
+    publish_game_db,
     validate_block_resolution,
     on_block_show_faces_changed,
     on_block_face_changed,
-    create_block,
-    create_block_with_material,
-    delete_block,
+    create_material_for_active_block,
+    clear_block_bindings,
     clear_block_face,
     block_all_from_active,
 )
-from .exporter import (
-    export_set,
-    export_active,
-    export_all,
-)
 from .handlers import (
+    setup_scene,
     register_handlers,
     unregister_handlers,
 )
-
-# Kept for callers of the pre-1.5 facade.
-_export_root_abs = export_root_abs
