@@ -1,4 +1,5 @@
 """Contiguous voxel samples. Each exposed quad uses one entire block-face UV."""
+from __future__ import annotations
 
 # Offsets are measured across the stage, perpendicular to the viewing direction.
 LAYOUTS = (
@@ -17,7 +18,7 @@ BLOCK_SIDES = (
 )
 
 
-def geometry(layout):
+def geometry(layout: str):
     if layout == "paving":
         cells = {(x, y, 0) for x in range(4) for y in range(4)}
     elif layout == "wall":

@@ -10,10 +10,13 @@ from __future__ import annotations
 import os
 import sqlite3
 import zlib
-import numpy as np
 
-from . import channels
+try:
+    import numpy as np
+except ModuleNotFoundError:  # pragma: no cover - outside Blender without numpy
+    np = None  # type: ignore[assignment]
 
+from ..domain import channels
 
 FORMAT_VERSION = "1"
 
@@ -49,7 +52,8 @@ CREATE TABLE IF NOT EXISTS block_roster (
     block_id     TEXT PRIMARY KEY,
     sort_order   INTEGER NOT NULL,
     mode         TEXT NOT NULL DEFAULT 'all' CHECK (mode IN ('all', 'faces')),
-    all_material TEXT NOT NULL DEFAULT ''
+    all_material TEXT NOT NULL DEFAULT '',
+    translucent  INTEGER NOT NULL DEFAULT 0 CHECK (translucent IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS block_faces (
@@ -81,6 +85,7 @@ AUTHORING_BITS: dict[str, int] = {
     "metallic": 32,
     "f0": 64,
     "emissive": 128,
+    "opacity": 256,
 }
 
 
@@ -102,36 +107,53 @@ def enabled_keys_from_mask(mask: int) -> set[str]:
     return result
 
 
+def _ensure_roster_translucent_column(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(block_roster)")}
+    if "translucent" not in cols:
+        conn.execute(
+            "ALTER TABLE block_roster ADD COLUMN translucent INTEGER NOT NULL DEFAULT 0 CHECK (translucent IN (0, 1))"
+        )
+
+
 def open_writable(path: str, kind: str = "library") -> sqlite3.Connection:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(path)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    has_meta = conn.execute(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')"
-    ).fetchone()[0]
-    if has_meta:
-        verify_version(conn, path)
-    conn.executescript(DDL)
-    if not has_meta:
+    try:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        has_meta = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')"
+        ).fetchone()[0]
+        if has_meta:
+            verify_version(conn, path)
+        conn.executescript(DDL)
+        _ensure_roster_translucent_column(conn)
+        if not has_meta:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('format_version', ?)",
+                (FORMAT_VERSION,),
+            )
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('format_version', ?)",
-            (FORMAT_VERSION,),
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('kind', ?)",
+            (kind,),
         )
-    conn.execute(
-        "INSERT OR IGNORE INTO meta (key, value) VALUES ('kind', ?)",
-        (kind,),
-    )
-    verify_version(conn, path)
-    return conn
+        verify_version(conn, path)
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def open_readonly(path: str) -> sqlite3.Connection:
     uri = "file:" + os.path.abspath(path).replace("\\", "/") + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
-    verify_version(conn, path)
-    return conn
+    try:
+        verify_version(conn, path)
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def verify_version(conn: sqlite3.Connection, path: str) -> None:
@@ -143,8 +165,10 @@ def verify_version(conn: sqlite3.Connection, path: str) -> None:
         raise ValueError(f"{path}: 不支持的 SQLite 材质库版本 {got}（需要 {FORMAT_VERSION}）")
 
 
-def _encode_grid_u8(channel: str, grid_topdown: np.ndarray) -> tuple[str, bytes, bytes | None]:
+def _encode_grid_u8(channel: str, grid_topdown) -> tuple[str, bytes, bytes | None]:
     """Encode a top-down (N, N, K) uint8 array with constant folding or lossless zlib."""
+    if np is None:
+        raise RuntimeError("numpy is required to encode pixel arrays")
     neutral = NEUTRALS[channel]
     k = len(neutral)
     contiguous = np.ascontiguousarray(grid_topdown, dtype=np.uint8)
@@ -158,8 +182,10 @@ def _encode_grid_u8(channel: str, grid_topdown: np.ndarray) -> tuple[str, bytes,
     return "texture", neutral, zlib.compress(raw, 6)
 
 
-def _decode_grid_u8(channel: str, resolution: int, row: tuple[str, bytes, bytes | None] | None) -> np.ndarray:
+def _decode_grid_u8(channel: str, resolution: int, row: tuple[str, bytes, bytes | None] | None):
     """Decode a SQLite channel row into a top-down (N, N, K) uint8 array."""
+    if np is None:
+        raise RuntimeError("numpy is required to decode pixel arrays")
     neutral = NEUTRALS[channel]
     k = len(neutral)
     if row is None:
@@ -177,9 +203,12 @@ def _decode_grid_u8(channel: str, resolution: int, row: tuple[str, bytes, bytes 
     return np.frombuffer(raw, dtype=np.uint8).reshape((resolution, resolution, k)).copy()
 
 
-def encode_authoring_channels(size: int, enabled_keys: set[str], bottom_up_arrays: dict[str, np.ndarray | None]):
+def encode_authoring_channels(size: int, enabled_keys: set[str], bottom_up_arrays: dict):
     """Convert Blender bottom-up float32 RGBA arrays into 9 canonical SQLite channel rows."""
-    def to_topdown_u8(key: str) -> np.ndarray | None:
+    if np is None:
+        raise RuntimeError("numpy is required to encode authoring channels")
+
+    def to_topdown_u8(key: str):
         if key != "albedo" and key not in enabled_keys:
             return None
         arr = bottom_up_arrays.get(key)
@@ -191,9 +220,13 @@ def encode_authoring_channels(size: int, enabled_keys: set[str], bottom_up_array
     albedo = to_topdown_u8("albedo")
     if albedo is not None:
         result["color"] = _encode_grid_u8("color", albedo[..., :3])
-        result["opacity"] = _encode_grid_u8("opacity", albedo[..., 3:4])
     else:
         result["color"] = ("default", NEUTRALS["color"], None)
+
+    opacity = to_topdown_u8("opacity")
+    if opacity is not None:
+        result["opacity"] = _encode_grid_u8("opacity", opacity[..., 0:1])
+    else:
         result["opacity"] = ("default", NEUTRALS["opacity"], None)
 
     normal = to_topdown_u8("normal")
@@ -211,11 +244,12 @@ def encode_authoring_channels(size: int, enabled_keys: set[str], bottom_up_array
     return result
 
 
-def decode_authoring_arrays(resolution: int, channel_rows: dict[str, tuple]) -> dict[str, np.ndarray]:
-    """Convert 9 SQLite channel rows into 8 bottom-up float32 (N, N, 4) arrays for Blender painting."""
+def decode_authoring_arrays(resolution: int, channel_rows: dict[str, tuple]) -> dict:
+    """Convert 9 SQLite channel rows into 9 bottom-up float32 (N, N, 4) arrays for Blender painting."""
+    if np is None:
+        raise RuntimeError("numpy is required to decode authoring channels")
     color = _decode_grid_u8("color", resolution, channel_rows.get("color"))[::-1].astype(np.float32) / 255.0
-    opacity = _decode_grid_u8("opacity", resolution, channel_rows.get("opacity"))[::-1].astype(np.float32) / 255.0
-    albedo = np.concatenate((color, opacity), axis=-1)
+    albedo = np.concatenate((color, np.ones((resolution, resolution, 1), dtype=np.float32)), axis=-1)
 
     n_xy_u8 = _decode_grid_u8("normal_xy", resolution, channel_rows.get("normal_xy"))[::-1]
     n_rg = n_xy_u8.astype(np.float32) / 255.0
@@ -227,7 +261,7 @@ def decode_authoring_arrays(resolution: int, channel_rows: dict[str, tuple]) -> 
     normal[..., 2] = nz
 
     arrays = {"albedo": albedo, "normal": normal}
-    for key in ("height", "ao", "roughness", "metallic", "f0", "emissive"):
+    for key in ("opacity", "height", "ao", "roughness", "metallic", "f0", "emissive"):
         val = _decode_grid_u8(key, resolution, channel_rows.get(key))[::-1, :, 0].astype(np.float32) / 255.0
         rgba = np.ones((resolution, resolution, 4), dtype=np.float32)
         rgba[..., 0] = val
@@ -267,7 +301,102 @@ def load_library_materials(lib_path: str) -> list[dict]:
         conn.close()
 
 
-def save_library_materials(lib_path: str, records: list[dict]) -> None:
+def _normalize_hex_tokens(raw: str) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in (raw or "").replace(",", " ").split():
+        token = part.strip().upper()
+        if token.startswith("#"):
+            token = token[1:]
+        if len(token) == 6 and all(ch in "0123456789ABCDEF" for ch in token):
+            norm = f"#{token}"
+            if norm not in seen:
+                seen.add(norm)
+                result.append(norm)
+    return result
+
+
+def load_used_colors(lib_path: str) -> list[str] | None:
+    """Return persisted `#RRGGBB` history from `library.sqlite`, or None if never stored."""
+    if not os.path.isfile(lib_path):
+        return None
+    conn = open_readonly(lib_path)
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'used_colors'"
+        ).fetchone()
+        if row is None:
+            return None
+        return _normalize_hex_tokens(row[0])
+    finally:
+        conn.close()
+
+
+def save_used_colors(lib_path: str, colors: list[str]) -> None:
+    """Persist `#RRGGBB` swatch history inside `library.sqlite` meta table."""
+    cleaned = _normalize_hex_tokens(" ".join(colors))
+    if not cleaned and not os.path.isfile(lib_path):
+        return
+    conn = open_writable(lib_path, kind="library")
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO meta (key, value) VALUES ('used_colors', ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (",".join(cleaned),),
+            )
+    finally:
+        conn.close()
+
+
+def _upsert_material_rows(conn: sqlite3.Connection, records: list[dict]) -> None:
+    for rec in records:
+        name = rec["name"]
+        conn.execute(
+            """INSERT INTO materials (name, resolution, normal_mode, normal_strength, enabled_mask)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET
+                   resolution = excluded.resolution,
+                   normal_mode = excluded.normal_mode,
+                   normal_strength = excluded.normal_strength,
+                   enabled_mask = excluded.enabled_mask""",
+            (
+                name,
+                int(rec["resolution"]),
+                rec["normal_mode"],
+                float(rec["normal_strength"]),
+                int(rec["enabled_mask"]),
+            ),
+        )
+        for ch, (state, cval, blob) in rec["channels"].items():
+            conn.execute(
+                """INSERT INTO material_channels (material, channel, state, const_value, data_blob)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(material, channel) DO UPDATE SET
+                       state = excluded.state,
+                       const_value = excluded.const_value,
+                       data_blob = excluded.data_blob""",
+                (name, ch, state, cval, blob),
+            )
+
+
+def upsert_library_materials(lib_path: str, records: list[dict]) -> None:
+    """Incrementally persist modified material records without rewriting unchanged materials."""
+    if not records:
+        return
+    conn = open_writable(lib_path, kind="library")
+    try:
+        with conn:
+            _upsert_material_rows(conn, records)
+    finally:
+        conn.close()
+
+
+def save_library_materials(
+    lib_path: str,
+    records: list[dict],
+    used_colors: list[str] | None = None,
+) -> None:
     conn = open_writable(lib_path, kind="library")
     try:
         with conn:
@@ -275,34 +404,14 @@ def save_library_materials(lib_path: str, records: list[dict]) -> None:
             existing = {row[0] for row in conn.execute("SELECT name FROM materials")}
             for stale in existing - keep:
                 conn.execute("DELETE FROM materials WHERE name = ?", (stale,))
-            for rec in records:
-                name = rec["name"]
+            _upsert_material_rows(conn, records)
+            if used_colors is not None:
+                cleaned = _normalize_hex_tokens(" ".join(used_colors))
                 conn.execute(
-                    """INSERT INTO materials (name, resolution, normal_mode, normal_strength, enabled_mask)
-                       VALUES (?, ?, ?, ?, ?)
-                       ON CONFLICT(name) DO UPDATE SET
-                           resolution = excluded.resolution,
-                           normal_mode = excluded.normal_mode,
-                           normal_strength = excluded.normal_strength,
-                           enabled_mask = excluded.enabled_mask""",
-                    (
-                        name,
-                        int(rec["resolution"]),
-                        rec["normal_mode"],
-                        float(rec["normal_strength"]),
-                        int(rec["enabled_mask"]),
-                    ),
+                    """INSERT INTO meta (key, value) VALUES ('used_colors', ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (",".join(cleaned),),
                 )
-                for ch, (state, cval, blob) in rec["channels"].items():
-                    conn.execute(
-                        """INSERT INTO material_channels (material, channel, state, const_value, data_blob)
-                           VALUES (?, ?, ?, ?, ?)
-                           ON CONFLICT(material, channel) DO UPDATE SET
-                               state = excluded.state,
-                               const_value = excluded.const_value,
-                               data_blob = excluded.data_blob""",
-                        (name, ch, state, cval, blob),
-                    )
     finally:
         conn.close()
 
@@ -360,21 +469,32 @@ def delete_library_material(lib_path: str, name: str) -> None:
 
 
 def _read_roster_rows(conn: sqlite3.Connection) -> list[dict]:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(block_roster)")}
+    has_trans = "translucent" in cols
     faces_by_block: dict[str, dict[str, str]] = {}
     for bid, face, mat in conn.execute("SELECT block_id, face, material FROM block_faces"):
         faces_by_block.setdefault(bid, {})[face] = mat or ""
-    rows = conn.execute(
-        "SELECT block_id, sort_order, mode, all_material FROM block_roster ORDER BY sort_order, block_id"
-    ).fetchall()
+    if has_trans:
+        rows = conn.execute(
+            "SELECT block_id, sort_order, mode, all_material, translucent FROM block_roster ORDER BY sort_order, block_id"
+        ).fetchall()
+    else:
+        rows = [
+            (*r, 0)
+            for r in conn.execute(
+                "SELECT block_id, sort_order, mode, all_material FROM block_roster ORDER BY sort_order, block_id"
+            ).fetchall()
+        ]
     return [
         {
             "id": bid,
             "sort_order": int(order),
             "mode": mode or "all",
             "all": all_mat or "",
+            "translucent": bool(trans),
             "faces": faces_by_block.get(bid, {}),
         }
-        for bid, order, mode, all_mat in rows
+        for bid, order, mode, all_mat, trans in rows
     ]
 
 
@@ -389,8 +509,8 @@ def save_draft_bindings(lib_path: str, blocks: list[dict]) -> None:
             conn.execute("DELETE FROM block_roster")
             for idx, b in enumerate(blocks):
                 conn.execute(
-                    "INSERT INTO block_roster (block_id, sort_order, mode, all_material) VALUES (?, ?, ?, ?)",
-                    (b["id"], idx, b["mode"], b["all"]),
+                    "INSERT INTO block_roster (block_id, sort_order, mode, all_material, translucent) VALUES (?, ?, ?, ?, ?)",
+                    (b["id"], idx, b["mode"], b["all"], int(bool(b.get("translucent", False)))),
                 )
                 for face, mat in b["faces"].items():
                     if face in channels.FACE_SLOTS and mat:
@@ -437,12 +557,20 @@ def load_merged_roster(game_path: str, lib_path: str, *, prefer_game: bool = Fal
                     "sort_order": gb["sort_order"],
                     "mode": d["mode"],
                     "all": d["all"],
+                    "translucent": gb["translucent"],
                     "faces": dict(d["faces"]),
                 }
             )
         else:
             merged.append(gb)
     return True, "", merged
+
+
+def _record_uses_opacity(rec: dict) -> bool:
+    if int(rec.get("enabled_mask", 0)) & AUTHORING_BITS["opacity"]:
+        return True
+    op_row = rec.get("channels", {}).get("opacity")
+    return bool(op_row and op_row[0] != "default")
 
 
 def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict]) -> tuple[bool, str]:
@@ -457,18 +585,20 @@ def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict]) -> tup
 
     game_conn = open_writable(game_path, kind="pack")
     missing_refs = []
+    rejected_opaque = []
     bound_blocks = 0
     used_materials: set[str] = set()
 
     try:
         with game_conn:
             game_roster = game_conn.execute(
-                "SELECT block_id FROM block_roster ORDER BY sort_order, block_id"
+                "SELECT block_id, translucent FROM block_roster ORDER BY sort_order, block_id"
             ).fetchall()
             if not game_roster:
                 return False, "游戏资源库中还没有方块名单，请先运行 minecraft roster"
 
-            for (bid,) in game_roster:
+            for bid, is_trans in game_roster:
+                allow_trans = bool(is_trans)
                 b = by_id.get(bid)
                 if b is None:
                     continue
@@ -477,6 +607,9 @@ def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict]) -> tup
                 if mode == "all":
                     if all_mat and all_mat not in lib_materials:
                         missing_refs.append(f"{bid}.all -> {all_mat}")
+                        all_mat = ""
+                    elif all_mat and not allow_trans and _record_uses_opacity(lib_materials[all_mat]):
+                        rejected_opaque.append(f"{bid}.all -> {all_mat}")
                         all_mat = ""
                     game_conn.execute(
                         "UPDATE block_roster SET mode = 'all', all_material = ? WHERE block_id = ?",
@@ -487,7 +620,10 @@ def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict]) -> tup
                         bound_blocks += 1
                         used_materials.add(all_mat)
                 else:
-                    if all_mat and all_mat not in lib_materials:
+                    if all_mat and (
+                        all_mat not in lib_materials
+                        or (not allow_trans and _record_uses_opacity(lib_materials[all_mat]))
+                    ):
                         all_mat = ""
                     valid_faces: dict[str, str] = {}
                     any_face = False
@@ -495,6 +631,9 @@ def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict]) -> tup
                         fmat = (b["faces"].get(face) or "").strip()
                         if fmat and fmat not in lib_materials:
                             missing_refs.append(f"{bid}.{face} -> {fmat}")
+                            fmat = ""
+                        elif fmat and not allow_trans and _record_uses_opacity(lib_materials[fmat]):
+                            rejected_opaque.append(f"{bid}.{face} -> {fmat}")
                             fmat = ""
                         valid_faces[face] = fmat
                         if fmat:
@@ -514,7 +653,6 @@ def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict]) -> tup
                                 (bid, face, fmat),
                             )
 
-            # Also include any materials still referenced by blocks in game_roster that weren't in `by_id`.
             for (all_m,) in game_conn.execute(
                 "SELECT all_material FROM block_roster WHERE mode = 'all' AND TRIM(all_material) <> ''"
             ):
@@ -526,7 +664,6 @@ def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict]) -> tup
                 if face_m in lib_materials:
                     used_materials.add(face_m)
 
-            # Replace published materials with exact binary copies of referenced materials only.
             existing_mats = {r[0] for r in game_conn.execute("SELECT name FROM materials")}
             for stale in existing_mats - used_materials:
                 game_conn.execute("DELETE FROM materials WHERE name = ?", (stale,))
@@ -566,4 +703,6 @@ def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict]) -> tup
     msg = f"已发布到游戏资源库: {bound_blocks} 个方块、{len(used_materials)} 套材质"
     if missing_refs:
         msg += f"（清理 {len(missing_refs)} 处失效材质引用）"
+    if rejected_opaque:
+        msg += f"（拦截 {len(rejected_opaque)} 处不透明方块对半透明材质的绑定）"
     return True, msg

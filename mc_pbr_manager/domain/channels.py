@@ -1,7 +1,15 @@
-"""Channel definitions shared by the manager and the exporter."""
-import numpy as np
+"""9-channel definitions, fixed physical height constants, and cube face slot specs."""
+from __future__ import annotations
+
+try:
+    import numpy as np
+except ModuleNotFoundError:  # pragma: no cover - outside Blender without numpy
+    np = None  # type: ignore[assignment]
 
 HEIGHT_NEUTRAL = 128 / 255
+HEIGHT_RANGE_DENOM = 64
+HEIGHT_HALF_RANGE = 1.0 / HEIGHT_RANGE_DENOM
+HEIGHT_SPAN = 2.0 * HEIGHT_HALF_RANGE
 
 CHANNELS = (
     {
@@ -10,6 +18,13 @@ CHANNELS = (
         "cn": "颜色",
         "colorspace": "sRGB",
         "default": 0.5,
+    },
+    {
+        "key": "opacity",
+        "label": "Opacity",
+        "cn": "半透明",
+        "colorspace": "Non-Color",
+        "default": 1.0,
     },
     {
         "key": "normal",
@@ -66,9 +81,7 @@ CHANNEL_KEYS = tuple(c["key"] for c in CHANNELS)
 BY_KEY = {c["key"]: c for c in CHANNELS}
 CHANNEL_ITEMS = [(c["key"], f'{c["label"]} {c["cn"]}', "") for c in CHANNELS]
 
-FILE_NAMES = {c["key"]: f'{c["key"]}.png' for c in CHANNELS}
-
-# Preview cube face slots. These are Blender axes, not Minecraft compass names.
+# Preview cube face slots (Blender axes: top=+Z, bottom=-Z, front=-Y, back=+Y, left=-X, right=+X).
 FACE_SLOTS = ("top", "bottom", "front", "back", "left", "right")
 FACE_LABELS = {
     "top": "Top (+Z)",
@@ -77,28 +90,6 @@ FACE_LABELS = {
     "back": "Back (+Y)",
     "left": "Left (-X)",
     "right": "Right (+X)",
-}
-
-# Export face numbers used in <material>_<number>.png names.
-FACE_NUMBERS = {
-    "top": 1,
-    "bottom": 2,
-    "front": 3,
-    "back": 4,
-    "left": 5,
-    "right": 6,
-}
-
-# The legacy/current workbench image names. New sets use MC_<set>_<Label>.
-LEGACY_IMAGE_NAMES = {
-    "albedo": "MC_Albedo",
-    "normal": "MC_Normal",
-    "height": "MC_Height",
-    "ao": "MC_AO",
-    "roughness": "MC_Roughness",
-    "metallic": "MC_Metallic",
-    "f0": "MC_F0",
-    "emissive": "MC_Emissive",
 }
 
 
@@ -113,7 +104,9 @@ def default_color(key: str) -> tuple[float, float, float, float]:
     return (value, value, value, 1.0)
 
 
-def default_array(key: str, size: int) -> np.ndarray:
+def default_array(key: str, size: int):
+    if np is None:
+        raise RuntimeError("numpy is required to allocate pixel arrays")
     arr = np.ones((size, size, 4), dtype=np.float32)
     if key == "normal":
         arr[..., 0] = 0.5

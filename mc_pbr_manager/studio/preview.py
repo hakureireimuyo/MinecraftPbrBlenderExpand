@@ -1,24 +1,25 @@
-"""Bind active blocks, face overrides and channels to the preview and editors."""
+"""Bind active blocks, face overrides, and channels to the preview stage and Image Editor."""
+from __future__ import annotations
+
 import traceback
 
 import bpy
 
-from . import channels, stacks
-from .studio import face_plane, preview_cube, stack_object
-from .records import (
+from ..domain import channels
+from ..domain.records import (
     FACE_SLOTS,
-    channel_enabled,
-    face_material,
     active_block,
     active_channel_key,
     active_set,
+    block_uses_set,
+    channel_enabled,
+    face_material,
+    is_block_bound,
+    primary_block_set_name,
 )
-from .materials import (
-    ensure_set_material,
-    missing_material,
-    build_set_material,
-)
-
+from . import stacks
+from .materials import build_set_material, ensure_set_material, missing_material
+from .stage import face_plane, preview_cube, stack_object
 
 _UPDATE_GUARD = False
 
@@ -36,19 +37,23 @@ def apply_cube_material(item):
 
 
 def apply_block_preview(scene):
-    """Assign block face materials to both the cube and the six tiling planes."""
+    """Assign block face materials (or the active standalone material) to the preview stage."""
     active = active_set(scene)
     block = active_block(scene)
     active_material = ensure_set_material(active) if active is not None else None
     missing = missing_material()
+    preview_set_only = (
+        block is None or getattr(scene, "mc_pbr_preview_target", "BLOCK") == "SET"
+    )
     face_materials = []
 
     for face in FACE_SLOTS:
-        face_set = face_material(scene, block, face) if block is not None else active
-        if face_set is None:
-            face_set = active
-        material = ensure_set_material(face_set) if face_set is not None else None
-        substitute = material or active_material or missing
+        if preview_set_only:
+            substitute = active_material or missing
+        else:
+            face_set = face_material(scene, block, face)
+            material = ensure_set_material(face_set) if face_set is not None else None
+            substitute = material or missing
         face_materials.append(substitute)
         plane = face_plane(scene, face)
         if plane is not None and plane.type == "MESH":
@@ -63,6 +68,10 @@ def apply_block_preview(scene):
         obj = stack_object(scene, layout)
         if obj:
             _assign_block_faces(obj.data, face_materials)
+    if getattr(scene, "mc_pbr_relief", False) or cube.get("mc_pbr_is_relief"):
+        from . import relief
+
+        relief.sync(scene)
 
 
 def _assign_block_faces(mesh, face_materials):
@@ -128,20 +137,28 @@ def set_canvas_image(scene, image):
 def set_image_editor(image) -> bool:
     if image is None:
         return False
-    screen = getattr(bpy.context, "screen", None)
-    if screen is None:
-        return False
+    screens = []
+    cur_screen = getattr(bpy.context, "screen", None)
+    if cur_screen is not None:
+        screens.append(cur_screen)
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is not None:
+        for win in wm.windows:
+            if win.screen is not None and win.screen not in screens:
+                screens.append(win.screen)
     found = False
-    for area in screen.areas:
-        if area.type == "IMAGE_EDITOR":
-            space = area.spaces.active
-            try:
-                space.image = image
-                if hasattr(space, "mode"):
-                    space.mode = "PAINT"
-                found = True
-            except Exception:
-                pass
+    for screen in screens:
+        for area in screen.areas:
+            if area.type == "IMAGE_EDITOR":
+                space = area.spaces.active
+                try:
+                    space.image = image
+                    if hasattr(space, "mode"):
+                        space.mode = "PAINT"
+                    area.tag_redraw()
+                    found = True
+                except Exception:
+                    pass
     return found
 
 
@@ -176,12 +193,39 @@ def paint_channel(scene, key: str) -> bool:
     return apply_channel(scene, set_editor=True)
 
 
+def focus_set_by_name(scene, set_name: str, *, preview_target: str | None = None) -> bool:
+    global _UPDATE_GUARD
+    if scene is None or not set_name:
+        return False
+    idx = next((i for i, s in enumerate(scene.mc_pbr_sets) if s.name == set_name), -1)
+    if idx < 0:
+        return False
+    prev_guard = _UPDATE_GUARD
+    _UPDATE_GUARD = True
+    try:
+        if int(scene.mc_pbr_active_index) != idx:
+            scene.mc_pbr_active_index = idx
+        if preview_target in {"BLOCK", "SET"}:
+            scene.mc_pbr_preview_target = preview_target
+        apply_active_set(scene)
+        apply_channel(scene, set_editor=True)
+    finally:
+        _UPDATE_GUARD = prev_guard
+    return True
+
+
 def on_active_index_changed(scene):
     global _UPDATE_GUARD
     if _UPDATE_GUARD:
         return
     _UPDATE_GUARD = True
     try:
+        active = active_set(scene)
+        block = active_block(scene)
+        if active is not None and block is not None and block_uses_set(block, active.name):
+            scene.mc_pbr_preview_target = "BLOCK"
+        else:
+            scene.mc_pbr_preview_target = "SET"
         apply_active_set(scene)
         apply_channel(scene, set_editor=True)
     except Exception:
@@ -205,6 +249,14 @@ def on_active_channel_changed(scene):
 
 def on_active_block_changed(scene):
     try:
+        scene.mc_pbr_preview_target = "BLOCK"
+        block = active_block(scene)
+        active = active_set(scene)
+        if block is not None and is_block_bound(block):
+            if active is None or not block_uses_set(block, active.name):
+                primary = primary_block_set_name(scene, block)
+                if primary and focus_set_by_name(scene, primary, preview_target="BLOCK"):
+                    return
         apply_block_preview(scene)
     except Exception:
         traceback.print_exc()

@@ -1,68 +1,69 @@
 """RNA properties and list widgets for the dual-SQLite MC PBR workflow."""
+from __future__ import annotations
+
 import bpy
 from bpy.props import (
     BoolProperty,
     CollectionProperty,
     EnumProperty,
-    FloatProperty,
     IntProperty,
     PointerProperty,
     StringProperty,
 )
 
-from . import channels, records
+from ..domain import channels, records
 
 
 def _on_active_index_changed(self, context):
-    from . import core
+    from .. import core
 
     core.on_active_index_changed(self)
 
 
 def _on_active_channel_changed(self, context):
-    from . import core
+    from .. import core
 
     core.on_active_channel_changed(self)
 
 
 def _on_active_block_changed(self, context):
-    from . import core
+    from .. import core
 
     core.on_active_block_changed(self)
 
 
 def _on_set_normal_changed(self, context):
-    from . import core
+    from .. import core
 
     core.on_set_normal_changed(self)
 
 
 def _on_block_face_changed(self, context):
-    from . import core
+    from .. import core
 
     core.on_block_face_changed(self)
 
 
 def _on_block_show_faces_changed(self, context):
-    from . import core
+    from .. import core
 
     core.on_block_show_faces_changed(self)
 
 
 def _on_channel_usage_changed(self, context):
-    from . import core
+    from .. import core
 
     core.on_channel_usage_changed(self)
 
 
 def _on_library_db_changed(self, context):
-    from . import core
+    from .. import core
 
     core.on_library_db_changed(self)
 
 
 def _on_game_db_changed(self, context):
-    from . import core
+    from .. import core
 
     core.load_roster(self)
 
@@ -72,6 +73,7 @@ class MCPBRTextureSet(bpy.types.PropertyGroup):
     resolution: IntProperty(name="Resolution", default=16, min=16, max=128)
 
     albedo: PointerProperty(type=bpy.types.Image)
+    opacity: PointerProperty(type=bpy.types.Image)
     normal: PointerProperty(type=bpy.types.Image)
     height: PointerProperty(type=bpy.types.Image)
     ao: PointerProperty(type=bpy.types.Image)
@@ -84,24 +86,17 @@ class MCPBRTextureSet(bpy.types.PropertyGroup):
 
     normal_mode: EnumProperty(
         name="Normal Mode",
-        description="Height 模式从高度图生成法线预览；Image 模式使用法线贴图",
+        description="Height 模式从高度图按固定物理基准预览凹凸；Image 模式使用法线贴图",
         items=(
-            ("HEIGHT", "Height", "按相邻像素高度差预览凹凸，不平滑像素边缘"),
-            ("IMAGE", "Normal Map", "使用法线通道贴图预览"),
+            ("HEIGHT", "Height", "按相邻像素高度差预览凹凸（固定 ±1/64 方块基准），不平滑像素边缘"),
+            ("IMAGE", "Normal Map", "使用法线通道贴图按 1:1 原始强度预览"),
         ),
         default="HEIGHT",
         update=_on_set_normal_changed,
     )
-    normal_strength: FloatProperty(
-        name="Normal Strength",
-        description="高度转法线/法线贴图的强度",
-        default=1.0,
-        min=0.0,
-        max=10.0,
-        update=_on_set_normal_changed,
-    )
 
     use_albedo: BoolProperty(name="Color", default=True)
+    use_opacity: BoolProperty(name="Opacity", default=False, update=_on_channel_usage_changed)
     use_normal: BoolProperty(name="Normal", default=True, update=_on_channel_usage_changed)
     use_height: BoolProperty(name="Height", default=False, update=_on_channel_usage_changed)
     use_ao: BoolProperty(name="AO", default=False, update=_on_channel_usage_changed)
@@ -115,6 +110,11 @@ class MCPBRBlock(bpy.types.PropertyGroup):
     block_id: StringProperty(name="Block ID", default="")
     name: StringProperty(name="Block Name", default="block")
     resolution: IntProperty(name="Resolution", default=0, min=0, max=128)
+    translucent: BoolProperty(
+        name="半透明管线方块",
+        description="由游戏方块注册表声明是否走透明渲染管线（只读，由 minecraft roster 同步）",
+        default=False,
+    )
     show_faces: BoolProperty(
         name="六个面独立材质",
         default=False,
@@ -135,6 +135,10 @@ class MCPBRBlock(bpy.types.PropertyGroup):
     right_set: StringProperty(default="", update=_on_block_face_changed)
 
 
+class MCPBRColorEntry(bpy.types.PropertyGroup):
+    hex_color: StringProperty(name="Hex Color", default="#808080")
+
+
 class MCPBR_UL_sets(bpy.types.UIList):
     bl_idname = "MCPBR_UL_sets"
 
@@ -148,8 +152,11 @@ class MCPBR_UL_sets(bpy.types.UIList):
             )
             sub = row.row(align=True)
             sub.alignment = "RIGHT"
-            tag = f"已用({uses})" if uses > 0 else "未分配"
-            sub.label(text=f"{item.resolution}px · {tag}")
+            sub.enabled = uses > 0
+            tag = f"{item.resolution}px · {uses}块" if uses > 0 else f"{item.resolution}px"
+            if records.set_has_opacity(item):
+                tag = f"{tag} · 半透明"
+            sub.label(text=tag)
         else:
             layout.label(text=item.name or "未命名", icon="IMAGE_DATA")
 
@@ -159,17 +166,24 @@ class MCPBR_UL_blocks(bpy.types.UIList):
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         bid = records.block_id_of(item) or "未命名"
+        is_trans = bool(getattr(item, "translucent", False))
+        label = f"{bid} [半透明]" if is_trans else bid
         bound = records.is_block_bound(item)
         summary = records.block_binding_summary(item)
+        if bound and item.resolution:
+            summary = f"{summary} · {item.resolution}px"
         if self.layout_type in {"DEFAULT", "COMPACT"}:
             row = layout.row(align=True)
-            row.label(text=bid, icon="CHECKMARK" if bound else "MESH_CUBE")
+            row.label(
+                text=label,
+                icon="CHECKMARK" if bound else ("SHADING_RENDERED" if is_trans else "MESH_CUBE"),
+            )
             sub = row.row(align=True)
             sub.alignment = "RIGHT"
             sub.enabled = bound
             sub.label(text=summary)
         else:
-            layout.label(text=bid, icon="CHECKMARK" if bound else "MESH_CUBE")
+            layout.label(text=label, icon="CHECKMARK" if bound else "MESH_CUBE")
 
     def filter_items(self, context, data, propname):
         items = getattr(data, propname)
@@ -188,7 +202,8 @@ class MCPBR_UL_blocks(bpy.types.UIList):
             if needle:
                 bid = records.block_id_of(item).lower()
                 summary = records.block_binding_summary(item).lower()
-                if needle not in bid and needle not in summary:
+                trans_tag = "半透明 translucent" if getattr(item, "translucent", False) else ""
+                if needle not in bid and needle not in summary and needle not in trans_tag:
                     flt_flags.append(0)
                     continue
             flt_flags.append(bitflag)
@@ -196,10 +211,11 @@ class MCPBR_UL_blocks(bpy.types.UIList):
 
 
 def _on_relief_changed(scene, context):
-    from . import core, relief, studio
+    from .. import core
+    from ..studio import relief, stage
 
     if scene.mc_pbr_relief and core.active_block(scene):
-        studio.ensure_studio(scene)
+        stage.ensure_studio(scene)
         core.apply_block_preview(scene)
     relief.sync(scene)
 
@@ -216,17 +232,45 @@ SCENE_PROPS = (
     "mc_pbr_game_db",
     "mc_pbr_status",
     "mc_pbr_last_resolution",
+    "mc_pbr_used_colors",
+    "mc_pbr_show_db_settings",
+    "mc_pbr_preview_target",
+    "mc_pbr_workbench_tab",
 )
 
 
 def register():
-    for cls in (MCPBRTextureSet, MCPBRBlock, MCPBR_UL_sets, MCPBR_UL_blocks):
+    for cls in (MCPBRTextureSet, MCPBRBlock, MCPBRColorEntry, MCPBR_UL_sets, MCPBR_UL_blocks):
         bpy.utils.register_class(cls)
 
     bpy.types.Scene.mc_pbr_sets = CollectionProperty(type=MCPBRTextureSet)
+    bpy.types.Scene.mc_pbr_used_colors = CollectionProperty(type=MCPBRColorEntry)
+    bpy.types.Scene.mc_pbr_show_db_settings = BoolProperty(
+        name="数据库路径配置",
+        description="展开或收起资产母库与游戏资源库路径及同步按钮",
+        default=False,
+    )
+    bpy.types.Scene.mc_pbr_preview_target = EnumProperty(
+        name="预览目标",
+        items=(
+            ("BLOCK", "当前方块", ""),
+            ("SET", "当前材质", ""),
+        ),
+        default="BLOCK",
+    )
+    bpy.types.Scene.mc_pbr_workbench_tab = EnumProperty(
+        name="工作台分类",
+        items=(
+            ("ALL", "全部", "一页显示全部 MC PBR 设置面板", "MATERIAL", 0),
+            ("PAINT", "绘制与调色", "仅显示材质通道绘制、法线与双调色盘", "BRUSH_DATA", 1),
+            ("BLOCKS", "方块与预览", "仅显示 3D 预览台与游戏方块配对", "MESH_CUBE", 2),
+            ("SETS", "材质资产库", "仅显示材质资产母库管理", "IMAGE_DATA", 3),
+        ),
+        default="ALL",
+    )
     bpy.types.Scene.mc_pbr_relief = BoolProperty(
         name="像素几何浮雕",
-        description="对整个预览台的方块材质应用高度：128 不动，0 内缩、255 外凸，最大位移为方块边长的 1/16",
+        description="对整个预览台的方块材质应用高度：128 不动，0 内缩、255 外凸，最大位移为方块边长的 1/64",
         update=_on_relief_changed,
     )
     bpy.types.Scene.mc_pbr_active_index = IntProperty(
@@ -280,5 +324,5 @@ def unregister():
     for attr in SCENE_PROPS:
         if hasattr(bpy.types.Scene, attr):
             delattr(bpy.types.Scene, attr)
-    for cls in (MCPBR_UL_blocks, MCPBR_UL_sets, MCPBRBlock, MCPBRTextureSet):
+    for cls in (MCPBR_UL_blocks, MCPBR_UL_sets, MCPBRColorEntry, MCPBRBlock, MCPBRTextureSet):
         bpy.utils.unregister_class(cls)

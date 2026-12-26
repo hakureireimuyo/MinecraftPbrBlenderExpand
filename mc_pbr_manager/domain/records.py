@@ -1,4 +1,6 @@
-"""Scene records, naming, decoupled SQLite database paths, and face lookups."""
+"""Scene records, naming, decoupled SQLite database paths, and face/translucency lookups."""
+from __future__ import annotations
+
 import os
 import re
 
@@ -6,9 +8,8 @@ import bpy
 
 from . import channels
 
-
 FACE_SLOTS = channels.FACE_SLOTS
-BLOCK_FACE_ATTRS = ("all_set",) + tuple("{}_set".format(face) for face in FACE_SLOTS)
+BLOCK_FACE_ATTRS = ("all_set",) + tuple(f"{face}_set" for face in FACE_SLOTS)
 BLOCK_FACE_LABELS = (("all", "All"),) + tuple((face, channels.FACE_LABELS[face]) for face in FACE_SLOTS)
 
 DEFAULT_LIBRARY_DB = "//library.sqlite"
@@ -74,9 +75,15 @@ def upgrade_project_paths(scene) -> None:
     if scene is None:
         return
     if not (getattr(scene, "mc_pbr_library_db", "") or "").strip():
-        scene["mc_pbr_library_db"] = DEFAULT_LIBRARY_DB
+        try:
+            scene.mc_pbr_library_db = DEFAULT_LIBRARY_DB
+        except Exception:
+            pass
     if not (getattr(scene, "mc_pbr_game_db", "") or "").strip():
-        scene["mc_pbr_game_db"] = DEFAULT_GAME_DB
+        try:
+            scene.mc_pbr_game_db = DEFAULT_GAME_DB
+        except Exception:
+            pass
 
 
 def unique_set_name(scene, name: str) -> str:
@@ -85,7 +92,7 @@ def unique_set_name(scene, name: str) -> str:
     candidate = base
     index = 2
     while candidate in used:
-        candidate = "{:s}_{:d}".format(base, index)
+        candidate = f"{base}_{index}"
         index += 1
     return candidate
 
@@ -112,7 +119,7 @@ def active_channel_key(scene) -> str:
 def channel_enabled(item, key: str) -> bool:
     if key == "albedo":
         return True
-    return bool(getattr(item, "use_{:s}".format(key), True))
+    return bool(getattr(item, f"use_{key}", True))
 
 
 def set_by_name(scene, name: str):
@@ -135,11 +142,11 @@ def face_material_name(block, face: str) -> str:
     if block is None:
         return ""
     if block.show_faces:
-        return (getattr(block, "{}_set".format(face), "") or "").strip()
+        return (getattr(block, f"{face}_set", "") or "").strip()
     return (block.all_set or "").strip()
 
 
-def face_material(scene, block, face):
+def face_material(scene, block, face: str):
     return set_by_name(scene, face_material_name(block, face))
 
 
@@ -153,7 +160,7 @@ def is_block_bound(block) -> bool:
     if block is None:
         return False
     if block.show_faces:
-        return any(bool((getattr(block, "{}_set".format(f), "") or "").strip()) for f in FACE_SLOTS)
+        return any(bool((getattr(block, f"{f}_set", "") or "").strip()) for f in FACE_SLOTS)
     return bool((block.all_set or "").strip())
 
 
@@ -162,15 +169,12 @@ def block_binding_summary(block) -> str:
         return "未配对"
     if not block.show_faces:
         return block.all_set
-    assigned = [
-        (getattr(block, "{}_set".format(f), "") or "").strip()
-        for f in FACE_SLOTS
-    ]
+    assigned = [(getattr(block, f"{f}_set", "") or "").strip() for f in FACE_SLOTS]
     non_empty = [m for m in assigned if m]
     unique = sorted(set(non_empty))
     if len(non_empty) == 6 and len(unique) == 1:
         return unique[0]
-    return "六面 {:d}/6".format(len(non_empty))
+    return f"六面 {len(non_empty)}/6"
 
 
 def material_use_count(scene, set_name: str) -> int:
@@ -181,3 +185,48 @@ def material_use_count(scene, set_name: str) -> int:
         if any(face_material_name(block, face) == set_name for face in FACE_SLOTS):
             count += 1
     return count
+
+
+def block_uses_set(block, set_name: str) -> bool:
+    if block is None or not set_name:
+        return False
+    return any(face_material_name(block, face) == set_name for face in FACE_SLOTS)
+
+
+def primary_block_set_name(scene, block) -> str:
+    if block is None:
+        return ""
+    if not block.show_faces:
+        name = (block.all_set or "").strip()
+        return name if set_by_name(scene, name) is not None else ""
+    for face in FACE_SLOTS:
+        name = (getattr(block, f"{face}_set", "") or "").strip()
+        if name and set_by_name(scene, name) is not None:
+            return name
+    return ""
+
+
+def set_has_opacity(item) -> bool:
+    return item is not None and channel_enabled(item, "opacity")
+
+
+def set_bound_to_opaque_blocks(scene, set_name: str) -> list[str]:
+    if scene is None or not set_name:
+        return []
+    result = []
+    for block in getattr(scene, "mc_pbr_blocks", ()):
+        if not bool(getattr(block, "translucent", False)) and block_uses_set(block, set_name):
+            result.append(block_id_of(block) or block.name)
+    return result
+
+
+def can_enable_opacity_on_set(scene, item) -> tuple[bool, str]:
+    if item is None:
+        return False, "没有激活的材质"
+    opaque_blocks = set_bound_to_opaque_blocks(scene, item.name)
+    if opaque_blocks:
+        sample = ", ".join(opaque_blocks[:2])
+        if len(opaque_blocks) > 2:
+            sample += f" 等 {len(opaque_blocks)} 个方块"
+        return False, f"材质已绑定到不透明方块（{sample}），禁止开启半透明通道"
+    return True, ""

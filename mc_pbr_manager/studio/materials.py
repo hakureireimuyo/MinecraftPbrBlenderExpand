@@ -1,8 +1,10 @@
 """Build and update preview shader graphs."""
+from __future__ import annotations
+
 import bpy
 
-from . import channels
-from .records import channel_enabled, safe_filename
+from ..domain import channels
+from ..domain.records import channel_enabled, safe_filename
 
 
 def _node(nodes, node_type: str, name: str, location):
@@ -23,7 +25,7 @@ def _texture_node(nodes, item, key: str, location):
     else:
         node = nodes.new("ShaderNodeRGB")
         node.outputs[0].default_value = channels.default_color(key)
-    node.name = "MC_Tex_{:s}".format(channels.BY_KEY[key]["label"])
+    node.name = f"MC_Tex_{channels.BY_KEY[key]['label']}"
     node.label = node.name
     node.location = location
     return node
@@ -48,13 +50,11 @@ def _normal_preview_mode(item) -> str:
 
 def _height_scale(item):
     width, height = item.height.size
-    depth = 0.1 * max(0.0, float(item.normal_strength))
+    depth = channels.HEIGHT_SPAN
     return (max(1, width) * depth, max(1, height) * depth, 1.0)
 
 
 def _build_pixel_height(nodes, links, item, bsdf, center):
-    # Forward differences also capture alternating one-pixel ridges, which
-    # disappear with centered differences. Never differentiate a filtered image.
     width, height = item.height.size
     uv = _node(nodes, "ShaderNodeTexCoord", "MC_Height_UV", (-1800, -2450))
     center.location = (-1250, -2250)
@@ -62,8 +62,10 @@ def _build_pixel_height(nodes, links, item, bsdf, center):
     links.new(uv.outputs["UV"], center.inputs["Vector"])
     gradient = _node(nodes, "ShaderNodeCombineXYZ", "MC_Height_Gradient", (-760, -2550))
     gradient.inputs["Z"].default_value = 1.0
-    for axis, offset, y in (("X", (1 / max(1, width), 0, 0), -2600),
-                            ("Y", (0, 1 / max(1, height), 0), -2950)):
+    for axis, offset, y in (
+        ("X", (1 / max(1, width), 0, 0), -2600),
+        ("Y", (0, 1 / max(1, height), 0), -2950),
+    ):
         shift = _node(nodes, "ShaderNodeVectorMath", "MC_Height_Offset_" + axis, (-1530, y))
         shift.operation = "ADD"
         shift.inputs[1].default_value = offset
@@ -99,7 +101,6 @@ def _build_pixel_height(nodes, links, item, bsdf, center):
 
 
 def _mask_relief_bump(nodes, links, normal):
-    # The companion mesh already has flat tops and actual side walls.
     flag = _node(nodes, "ShaderNodeAttribute", "MC_Relief_Object", (-350, -2900))
     flag.attribute_type = "OBJECT"
     flag.attribute_name = "mc_pbr_is_relief"
@@ -111,8 +112,6 @@ def _mask_relief_bump(nodes, links, normal):
 
 
 def _build_normal_nodes(nodes, links, item, bsdf):
-    """Build the available pixel-height or normal map preview branch."""
-    strength = max(0.0, float(item.normal_strength))
     mode = _normal_preview_mode(item)
     if mode == "HEIGHT":
         tex_height = _texture_node(nodes, item, "height", (-1100, 50))
@@ -124,9 +123,30 @@ def _build_normal_nodes(nodes, links, item, bsdf):
     tex_normal = _texture_node(nodes, item, "normal", (-1100, 50))
     normal_map = _node(nodes, "ShaderNodeNormalMap", "MC_NormalMap", (650, 50))
     normal_map.space = "TANGENT"
-    normal_map.inputs["Strength"].default_value = min(10.0, strength)
+    normal_map.inputs["Strength"].default_value = 1.0
     links.new(tex_normal.outputs["Color"], normal_map.inputs["Color"])
     links.new(normal_map.outputs["Normal"], bsdf.inputs["Normal"])
+
+
+def _has_usable_opacity(item) -> bool:
+    return channel_enabled(item, "opacity") and getattr(item, "opacity", None) is not None
+
+
+def _configure_transparency(material, has_opacity: bool) -> None:
+    if material is None:
+        return
+    if hasattr(material, "surface_render_method"):
+        try:
+            target = "BLENDED" if has_opacity else "DITHERED"
+            if material.surface_render_method != target:
+                material.surface_render_method = target
+        except Exception:
+            pass
+    if hasattr(material, "blend_method"):
+        try:
+            material.blend_method = "BLEND" if has_opacity else "OPAQUE"
+        except Exception:
+            pass
 
 
 def _normal_graph_matches(item) -> bool:
@@ -134,6 +154,9 @@ def _normal_graph_matches(item) -> bool:
     if material is None or not material.use_nodes or material.node_tree is None:
         return False
     nodes = material.node_tree.nodes
+    has_opacity_node = nodes.get("MC_Opacity_Value") is not None
+    if has_opacity_node != _has_usable_opacity(item):
+        return False
     has_bump = nodes.get("MC_Height_Bump") is not None
     has_height = nodes.get("MC_Height_Normal") is not None
     has_normal_map = nodes.get("MC_NormalMap") is not None
@@ -145,23 +168,15 @@ def _normal_graph_matches(item) -> bool:
     return not has_bump and not has_normal_map and not has_height
 
 
-def _connect_albedo_alpha(tree, texture, bsdf):
-    # Also upgrade existing managed graphs without rebuilding custom node edits.
-    if texture and texture.type == "TEX_IMAGE" and bsdf and bsdf.type == "BSDF_PRINCIPLED":
-        alpha = bsdf.inputs["Alpha"]
-        if not alpha.is_linked:
-            tree.links.new(texture.outputs["Alpha"], alpha)
-
-
 def build_set_material(item, force: bool = False):
     material = item.material
+    use_opacity = _has_usable_opacity(item)
     if material and not force and material.node_tree and _normal_preview_mode(item) == "HEIGHT":
         tree = material.node_tree
         old = tree.nodes.get("MC_Height_Bump")
         center = tree.nodes.get("MC_Tex_Height")
         bsdf = tree.nodes.get("MC_Principled")
         if old and center and center.type == "TEX_IMAGE" and center.image == item.height and bsdf:
-            # Migrate just the generated height branch, keeping paint and other shader nodes intact.
             active = tree.nodes.active
             if active == old:
                 active = center
@@ -179,15 +194,17 @@ def build_set_material(item, force: bool = False):
         normal = tree.nodes.get("MC_Height_Normal")
         if normal and not normal.inputs["Strength"].is_linked:
             _mask_relief_bump(tree.nodes, tree.links, normal)
-        _connect_albedo_alpha(tree, tree.nodes.get("MC_Tex_Color"), tree.nodes.get("MC_Principled"))
+        slope = tree.nodes.get("MC_Height_Slope")
+        if slope is not None and item.height is not None:
+            slope.inputs[1].default_value = _height_scale(item)
+        _configure_transparency(material, use_opacity)
         return material
 
     if material is None:
-        material = bpy.data.materials.new(
-            "MC_Preview_{:s}".format(safe_filename(item.name))
-        )
+        material = bpy.data.materials.new(f"MC_Preview_{safe_filename(item.name)}")
         item.material = material
     material.use_nodes = True
+    _configure_transparency(material, use_opacity)
     nodes = material.node_tree.nodes
     links = material.node_tree.links
     nodes.clear()
@@ -197,7 +214,6 @@ def build_set_material(item, force: bool = False):
     links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
 
     tex_albedo = _texture_node(nodes, item, "albedo", (-1100, 450))
-    _connect_albedo_alpha(material.node_tree, tex_albedo, bsdf)
     tex_ao = _texture_node(nodes, item, "ao", (-1100, -750))
     tex_roughness = _texture_node(nodes, item, "roughness", (-1100, 850))
     tex_metallic = _texture_node(nodes, item, "metallic", (-1100, -1150))
@@ -215,6 +231,13 @@ def build_set_material(item, force: bool = False):
         conv = _node(nodes, "ShaderNodeRGBToBW", name, location)
         links.new(texture.outputs["Color"], conv.inputs["Color"])
         return conv
+
+    if use_opacity:
+        tex_opacity = _texture_node(nodes, item, "opacity", (-1100, 220))
+        opacity_value = to_value(tex_opacity, (-850, 220), "MC_Opacity_Value")
+        links.new(opacity_value.outputs["Val"], bsdf.inputs["Alpha"])
+    else:
+        bsdf.inputs["Alpha"].default_value = 1.0
 
     rough_value = to_value(tex_roughness, (-850, 850), "MC_Roughness_Value")
     links.new(rough_value.outputs["Val"], bsdf.inputs["Roughness"])
@@ -266,26 +289,3 @@ def missing_material():
     bsdf.inputs["Roughness"].default_value = 0.6
     links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
     return material
-
-
-def update_normal_strength_nodes(item) -> bool:
-    """Lightweight slider update: only change the existing normal node values."""
-    material = item.material
-    if material is None or not material.use_nodes or material.node_tree is None:
-        return False
-    nodes = material.node_tree.nodes
-    strength = max(0.0, float(item.normal_strength))
-    mode = _normal_preview_mode(item)
-    if mode == "HEIGHT":
-        slope = nodes.get("MC_Height_Slope")
-        if slope is None or not _normal_graph_matches(item):
-            return False
-        slope.inputs[1].default_value = _height_scale(item)
-        return True
-    if mode != "IMAGE":
-        return False
-    normal_map = nodes.get("MC_NormalMap")
-    if normal_map is None or nodes.get("MC_Height_Bump") is not None:
-        return False
-    normal_map.inputs["Strength"].default_value = min(10.0, strength)
-    return True

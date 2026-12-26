@@ -1,27 +1,98 @@
-# MC PBR：双 SQLite 二进制材质库说明 (v3.0)
+# MC PBR Texture Set Manager (`v3.2`)
 
-本插件与游戏运行时共享同一套 **SQLite 表结构（`format_version = 1`）与 9 通道原始像素二进制协议**，全流程不经过 PNG 编解码、OCIO 色彩空间转换或 JSON 清单：
+面向 **Blender 5.1+** 的 Minecraft 像素级 PBR 材质制作、调色、三维浮雕预览与**双 SQLite 二进制数据库同步**插件。
 
-1. **制作资产母库（`library.sqlite`）**：由 Blender 插件独占维护，保存全部绘制中、半成品、未分配及已完成的材质源通道纯二进制数据，以及本地未发布的方块配对草稿。
-2. **游戏资源库（`materials.sqlite`）**：
-   - 游戏侧运行 `minecraft roster` 将已注册的非空气方块 ID 增量补入 `block_roster` 表（`INSERT OR IGNORE`，不删改已有配对与贴图数据）；
-   - 插件侧只读加载 `block_roster` 中的真实方块 ID（不支持自定义虚拟方块），在点击「发布到游戏库」时将配对关系与实际引用的材质二进制通道原子写入 `materials.sqlite`；
-   - 游戏运行时通过 `rusqlite` 直接读取原始字节构建 GPU 纹理数组。
+全流程采用**纯内存画布（`bpy.types.Image`）+ 双同构 SQLite 二进制库（`format_version = 1`）**，不经过任何外部 PNG 文件读写、OCIO 色彩空间折损或 JSON 清单：
 
-## 9 个独立逻辑通道与字节布局
+- **独立编辑器入口**：在任意分栏左上角「编辑器类型」中选择 **`MC PBR 工作台`**（或通过顶部菜单 `Window > 打开 MC PBR 工作台独立窗口`），与 Blender 原生 `属性 (Properties)` 面板完全独立并存、随时无损切换。
+- **双调色板与 9 独立逻辑通道**：内置 16 级 **4 位灰度固定调色板**（附当前通道精确中性值一键复位）与 **已用颜色历史色板**（颜色画布落笔自动采集、支持吸管提取与 `library.sqlite` 持久化）；将 `Metallic` 与电介质 `F0`、`Color` 与 `Opacity` 彻底解耦为 9 个独立无损通道。
+- **三维预览台与有符号像素几何浮雕**：自动构建含标准方块、六面展平采样卡以及地铺/墙面/阶梯连续体素阵列的场景局部预览台，支持固定 `±1/64` 方块基准的像素法线与 Geometry Nodes 实体凹凸浮雕预览。
+- **官方方块名单约束与原子发布**：只读同步游戏资源库 `materials.sqlite` 中的真实方块 ID 与半透明渲染管线声明（严禁不透明方块绑定带 `opacity` 半透明通道的材质），一键将有效配对与被引用的材质二进制数据原子发布至游戏库。
 
-所有纹理栅格在 `data_blob` 中均按**顶行到底行、左列到右列（Top-Down Row-Major）**顺序排列为连续 `u8` 字节流，经标准 `zlib` 无损压缩存储；当整张图所有纹素同值时折叠为 `state = 'default' | 'constant'`，仅存 `const_value`（1～3 字节），`data_blob = NULL`。
+---
 
-| `channel` | 每纹素字节 | `default` 中性值 | 语义 |
-|---|---:|---|---|
-| `color` | 3 (`RGB8`) | `[128, 128, 128]` | sRGB 基础色 |
-| `opacity` | 1 (`R8`) | `[255]` | 线性不透明度（0 全透明，255 不透明） |
-| `normal_xy` | 2 (`RG8`) | `[128, 128]` | 切线空间法线 XY（+X 向右、+Y 向上，128 为零偏转；上传顶行优先 UV 时翻转 Y） |
-| `ao` | 1 (`R8`) | `[255]` | 环境光遮蔽（255 无遮蔽，0 全遮蔽） |
-| `height` | 1 (`R8`) | `[128]` | 有符号像素高度（128 原位，0 内缩 1/16 格，255 外凸 1/16 格） |
-| `roughness` | 1 (`R8`) | `[128]` | 线性粗糙度（128 对应 0.5） |
-| `metallic` | 1 (`R8`) | `[0]` | 独立金属度（0 非金属，255 金属，不再与 F0 共用通道） |
-| `f0` | 1 (`R8`) | `[10]` | 独立电介质 F0（完整 0–255 量程，默认 10 ≈ 0.04） |
-| `emissive` | 1 (`R8`) | `[0]` | 自发光强度（完整 0–255 量程） |
+## 仓库目录结构
 
-六面方向约定保持不变：`top (+Z)`、`bottom (-Z)`、`front (-Y/南)`、`back (+Y/北)`、`left (-X/西)`、`right (+X/东)`。
+```text
+MinecraftPbrBlenderExpand/
+├── mc_pbr_manager/              # Blender 可安装插件包核心源码
+│   ├── __init__.py              # bl_info 元信息与插件生命周期入口
+│   ├── core.py                  # 统一领域与生命周期门面（Facade）
+│   ├── domain/                  # 领域模型与业务规则层
+│   │   ├── channels.py          # 9 通道规格、默认中性值与六面方位常量
+│   │   ├── records.py           # 场景状态查询、双库路径解析与半透明资格判定
+│   │   ├── texture_sets.py      # 材质资产 CRUD、脏画布增量刷盘与高度转法线烘焙
+│   │   └── blocks.py            # 游戏方块名册同步、面分辨率/半透明校验与原子发布
+│   ├── storage/                 # 持久化与内存像素层
+│   │   ├── db.py                # 双 SQLite 存储引擎、DDL 与 9 通道 zlib 二进制编解码
+│   │   ├── images.py            # 纯内存 bpy.types.Image 像素读写与脏标记管理
+│   │   └── handlers.py          # Blender 保存/加载/撤销持久化生命周期钩子
+│   ├── studio/                  # 3D 预览台与几何浮雕层
+│   │   ├── stage.py             # 场景局部预览台集合构建与 3D 视口相机聚焦
+│   │   ├── stacks.py            # 连续体素阵列几何生成（地铺 / 墙面 / 阶梯，无内部重合面）
+│   │   ├── materials.py         # Principled BSDF + 逐像素前向差分高度/切线法线节点图
+│   │   ├── preview.py           # 方块六面材质绑定与 Image Editor 绘制画布联动
+│   │   └── relief.py            # Geometry Nodes 有符号像素几何浮雕生成器
+│   └── ui/                      # 界面、属性、操作符与独立工作台层
+│       ├── props.py             # RNA PropertyGroup、UIList 与 Scene 属性注册
+│       ├── palette.py           # 4 位灰度色板、已用颜色追踪与自定义色块图标渲染
+│       ├── operators.py         # 材质/数据库/通道/预览/色板全部 Blender Operator
+│       ├── panels.py            # 模块化面板绘制组件
+│       └── workbench.py         # 独立「MC PBR 工作台」编辑器类型与属性栏头部集成
+├── docs/                        # 详细设计、协议与使用文档
+│   ├── README.md                # 文档导航索引
+│   ├── architecture.md          # 插件四层架构、模块边界与关键机制说明
+│   ├── sqlite-protocol.md       # 双 SQLite 表结构与 9 通道二进制编码规范
+│   └── workflow.md              # 美术制作、调色、预览与游戏联调完整工作流
+├── scripts/
+│   └── package.py               # AST 静态导入校验与纯净 Blender 插件 ZIP 打包脚本
+├── tests/
+│   └── test_storage_and_domain.py # 纯 Python 单元测试（包结构、SQLite 协议、半透明拦截、体素几何）
+├── pyproject.toml               # Python 工程元数据与检查配置
+├── .editorconfig                # 跨编辑器编码与缩进规范
+├── .gitignore                   # 忽略构建产物（dist/*.zip）、工程文件（*.blend*）与数据库（*.sqlite）
+└── LICENSE                      # MIT 开源许可证
+```
+
+> **版本控制边界**：本代码仓库**不追踪**任何 `.blend` 制作工程、`.sqlite` 材质数据库或打包生成的 `.zip` 安装包。构建产物统一输出到被忽略的 `dist/` 目录。
+
+---
+
+## 打包与安装
+
+### 1. 构建可安装插件 ZIP
+
+在仓库根目录运行打包脚本（仅依赖 Python 3.11+ 标准库，打包前会自动执行全模块 AST 语法与相对导入符号校验）：
+
+```bash
+python scripts/package.py
+```
+
+默认生成 `dist/mc_pbr_manager.zip`（归档内顶层目录为 `mc_pbr_manager/`，仅含纯净 `.py` 源码，不含 `.git`、`docs`、`tests` 或 `__pycache__`）。
+
+### 2. 在 Blender 5.1+ 中安装
+
+1. 打开 Blender，进入 `Edit > Preferences > Add-ons`。
+2. 点击右上角下拉菜单 `Install from Disk...`，选择 `dist/mc_pbr_manager.zip`。
+3. 启用 **Material: MC PBR Texture Set Manager**。
+4. 在任意编辑器左上角切换至 **`MC PBR 工作台`**，或点击顶部菜单 `Window > 打开 MC PBR 工作台独立窗口`。
+
+---
+
+## 开发测试
+
+无需启动 Blender，即可在标准 Python 3.11+ 环境下运行静态结构校验与双 SQLite 存储引擎单元测试：
+
+```bash
+python -m unittest discover -s tests -v
+python scripts/package.py --check-only
+```
+
+---
+
+## 文档导航
+
+- [文档总索引](docs/README.md)
+- [分层架构与关键机制](docs/architecture.md)
+- [双 SQLite 数据库与 9 通道二进制协议](docs/sqlite-protocol.md)
+- [材质绘制与游戏发布工作流](docs/workflow.md)

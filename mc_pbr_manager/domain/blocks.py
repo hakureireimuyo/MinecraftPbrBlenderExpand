@@ -1,23 +1,27 @@
 """Roster-only block bindings and direct publishing to the game SQLite resource database."""
+from __future__ import annotations
+
 import traceback
 
 import bpy
 
-from . import db
+from ..storage import db
+from ..studio.preview import apply_active_set, apply_block_preview, focus_set_by_name
+from ..studio.stage import ensure_studio
 from .records import (
     FACE_SLOTS,
     active_block,
     active_set,
     block_id_of,
+    block_uses_set,
     game_db_abs,
     is_block_bound,
     library_db_abs,
+    primary_block_set_name,
     same_struct,
     set_by_name,
+    set_has_opacity,
 )
-from .preview import apply_active_set, apply_block_preview
-from .studio import ensure_studio
-
 
 _ROSTER_GUARD = False
 _BLOCK_VALIDATION_GUARD = False
@@ -64,6 +68,7 @@ def _scene_blocks_payload(scene) -> list[dict]:
                 "id": bid,
                 "mode": "faces" if block.show_faces else "all",
                 "all": (block.all_set or "").strip(),
+                "translucent": bool(getattr(block, "translucent", False)),
                 "faces": {
                     face: (getattr(block, f"{face}_set", "") or "").strip()
                     for face in FACE_SLOTS
@@ -125,11 +130,13 @@ def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
                 bid = entry["id"]
                 b.block_id = bid
                 b.name = bid
+                b.translucent = bool(entry.get("translucent", False))
                 b.show_faces = entry["mode"] == "faces"
                 b.all_set = entry["all"]
                 faces = entry["faces"]
                 for face in FACE_SLOTS:
                     setattr(b, f"{face}_set", faces.get(face, ""))
+                validate_block_translucency(scene, b)
                 recompute_block_resolution(scene, b)
                 if bid == prev_id:
                     selected = len(scene.mc_pbr_blocks) - 1
@@ -169,11 +176,42 @@ def publish_game_db(scene) -> tuple[bool, str]:
     return ok, msg
 
 
+def validate_block_translucency(scene, block) -> bool:
+    """Reject binding any material with the opacity channel enabled to a non-translucent block."""
+    global _BLOCK_VALIDATION_GUARD
+    if block is None or bool(getattr(block, "translucent", False)):
+        return True
+    prev_guard = _BLOCK_VALIDATION_GUARD
+    _BLOCK_VALIDATION_GUARD = True
+    rejected = []
+    try:
+        all_mat = set_by_name(scene, block.all_set)
+        if set_has_opacity(all_mat):
+            rejected.append(all_mat.name)
+            block.all_set = ""
+        for face in FACE_SLOTS:
+            attr = f"{face}_set"
+            face_mat = set_by_name(scene, getattr(block, attr, ""))
+            if set_has_opacity(face_mat):
+                if face_mat.name not in rejected:
+                    rejected.append(face_mat.name)
+                setattr(block, attr, "")
+    finally:
+        _BLOCK_VALIDATION_GUARD = prev_guard
+    if rejected:
+        bid = block_id_of(block) or block.name
+        names = ", ".join(rejected)
+        scene.mc_pbr_status = f"拒绝绑定：方块 {bid} 未在游戏中声明为半透明，不能使用带半透明通道的材质（{names}）"
+        return False
+    return True
+
+
 def validate_block_resolution(scene, block):
     """All assigned faces of one block must share one resolution."""
     global _BLOCK_VALIDATION_GUARD
     if _BLOCK_VALIDATION_GUARD or _ROSTER_GUARD:
         return
+    validate_block_translucency(scene, block)
     _BLOCK_VALIDATION_GUARD = True
     try:
         base = 0
@@ -245,6 +283,14 @@ def on_block_face_changed(block_item):
                     validate_block_resolution(scene, block)
                     save_draft_roster(scene)
                     if int(scene.mc_pbr_active_block_index) == index:
+                        scene.mc_pbr_preview_target = "BLOCK"
+                        active = active_set(scene)
+                        if is_block_bound(block) and (
+                            active is None or not block_uses_set(block, active.name)
+                        ):
+                            primary = primary_block_set_name(scene, block)
+                            if primary and focus_set_by_name(scene, primary, preview_target="BLOCK"):
+                                return
                         apply_block_preview(scene)
                     return
     except Exception:
@@ -285,6 +331,7 @@ def create_material_for_active_block(scene, name: str = "", resolution: int = 16
     finally:
         _BLOCK_MODE_GUARD = False
     save_draft_roster(scene)
+    scene.mc_pbr_preview_target = "BLOCK"
     apply_active_set(scene)
     scene.mc_pbr_status = f"已为方块 {bid} 创建并绑定材质 {item.name}"
     return item
@@ -330,7 +377,12 @@ def block_all_from_active(scene) -> bool:
     active = active_set(scene)
     if block is None or active is None:
         return False
+    if not bool(getattr(block, "translucent", False)) and set_has_opacity(active):
+        bid = block_id_of(block) or block.name
+        scene.mc_pbr_status = f"拒绝绑定：方块 {bid} 未在游戏中声明为半透明，不能绑定半透明材质 {active.name}"
+        return False
     block.all_set = active.name
+    scene.mc_pbr_preview_target = "BLOCK"
     save_draft_roster(scene)
     apply_block_preview(scene)
     return True

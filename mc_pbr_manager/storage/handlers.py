@@ -1,15 +1,18 @@
 """Blender file lifecycle hooks for SQLite persistence."""
+from __future__ import annotations
+
 import os
 import traceback
 
 import bpy
 
-from . import blocks
-from .preview import apply_active_set
-from .records import game_db_abs, upgrade_project_paths
-from .studio import upgrade_stack_layout
-from .texture_sets import ensure_current_set, save_all_libraries
-
+from ..domain import blocks
+from ..domain.records import game_db_abs, upgrade_project_paths
+from ..domain.texture_sets import ensure_current_set, save_all_libraries
+from ..studio import relief
+from ..studio.preview import apply_active_set
+from ..studio.stage import upgrade_stack_layout
+from ..ui import palette
 
 _HANDLERS_REGISTERED = False
 
@@ -18,6 +21,7 @@ def setup_scene(scene) -> None:
     upgrade_project_paths(scene)
     upgrade_stack_layout(scene)
     ensure_current_set(scene)
+    palette.sync_used_color_icons(scene)
     if os.path.isfile(game_db_abs(scene)):
         blocks.load_roster(scene)
     apply_active_set(scene)
@@ -35,11 +39,25 @@ def _on_save_pre(*args):
 
 @bpy.app.handlers.persistent
 def _on_load_post(*args):
+    relief.invalidate_caches()
     for scene in bpy.data.scenes:
         try:
             setup_scene(scene)
         except Exception:
             traceback.print_exc()
+    try:
+        relief.cleanup_unused_tiles()
+    except Exception:
+        traceback.print_exc()
+
+
+@bpy.app.handlers.persistent
+def _on_undo_or_redo(*args):
+    try:
+        relief.invalidate_caches()
+        palette.reset_canvas_tracker()
+    except Exception:
+        traceback.print_exc()
 
 
 def register_handlers():
@@ -48,6 +66,8 @@ def register_handlers():
         return
     bpy.app.handlers.save_pre.append(_on_save_pre)
     bpy.app.handlers.load_post.append(_on_load_post)
+    bpy.app.handlers.undo_post.append(_on_undo_or_redo)
+    bpy.app.handlers.redo_post.append(_on_undo_or_redo)
     _HANDLERS_REGISTERED = True
 
 
@@ -56,6 +76,8 @@ def unregister_handlers():
     for handlers, callback in (
         (bpy.app.handlers.save_pre, _on_save_pre),
         (bpy.app.handlers.load_post, _on_load_post),
+        (bpy.app.handlers.undo_post, _on_undo_or_redo),
+        (bpy.app.handlers.redo_post, _on_undo_or_redo),
     ):
         if callback in handlers:
             try:

@@ -1,36 +1,37 @@
 """SQLite-backed texture set asset library lifecycle and pure in-memory painting management."""
+from __future__ import annotations
+
 import os
 import traceback
 
 import bpy
 import numpy as np
 
-from . import channels, db
+from ..storage import db
+from ..storage.images import (
+    channel_array,
+    create_or_update_memory_image,
+    is_set_dirty,
+    mark_scene_images_clean,
+    mark_set_images_clean,
+    normal_from_height,
+    read_pixels,
+    resize_nearest,
+    write_pixels,
+)
+from ..studio.materials import build_set_material
+from ..studio.preview import apply_active_set, apply_block_preview, apply_channel
+from ..ui import palette
+from . import channels
 from .records import (
-    BLOCK_FACE_ATTRS,
-    FACE_SLOTS,
     active_set,
+    can_enable_opacity_on_set,
     channel_enabled,
     library_db_abs,
     safe_filename,
     same_struct,
     unique_set_name,
 )
-from .images import (
-    channel_array,
-    create_or_update_memory_image,
-    normal_from_height,
-    read_pixels,
-    resize_nearest,
-    write_pixels,
-)
-from .materials import build_set_material, update_normal_strength_nodes
-from .preview import (
-    apply_active_set,
-    apply_block_preview,
-    apply_channel,
-)
-
 
 _SUPPRESS_CALLBACKS = False
 
@@ -55,7 +56,7 @@ def _serialize_item_for_db(item) -> dict:
         "name": item.name,
         "resolution": size,
         "normal_mode": item.normal_mode if item.normal_mode in {"HEIGHT", "IMAGE"} else "HEIGHT",
-        "normal_strength": float(item.normal_strength),
+        "normal_strength": 1.0,
         "enabled_mask": mask,
         "channels": db.encode_authoring_channels(size, enabled, arrays),
     }
@@ -66,11 +67,27 @@ def save_library(scene) -> int:
     if scene is None:
         return 0
     lib_path = library_db_abs(scene)
-    if len(scene.mc_pbr_sets) == 0 and not os.path.isfile(lib_path):
+    used_colors = palette.scene_used_hex_list(scene)
+    if len(scene.mc_pbr_sets) == 0 and not used_colors and not os.path.isfile(lib_path):
         return 0
     records = [_serialize_item_for_db(item) for item in scene.mc_pbr_sets]
-    db.save_library_materials(lib_path, records)
+    db.save_library_materials(lib_path, records, used_colors=used_colors)
+    mark_scene_images_clean(scene)
     return len(records)
+
+
+def flush_dirty_sets(scene) -> int:
+    """Auto-flush painted in-memory images to `library.sqlite` and clear Blender's `is_dirty` flag."""
+    if _SUPPRESS_CALLBACKS or scene is None:
+        return 0
+    dirty_items = [item for item in scene.mc_pbr_sets if is_set_dirty(item)]
+    if not dirty_items:
+        return 0
+    records = [_serialize_item_for_db(item) for item in dirty_items]
+    db.upsert_library_materials(library_db_abs(scene), records)
+    for item in dirty_items:
+        mark_set_images_clean(item)
+    return len(dirty_items)
 
 
 def save_all_libraries() -> int:
@@ -130,8 +147,10 @@ def load_library(scene) -> int:
             item.name = unique_set_name(scene, rec["name"])
             item.resolution = res
             item.normal_mode = rec["normal_mode"] if rec["normal_mode"] in {"HEIGHT", "IMAGE"} else "HEIGHT"
-            item.normal_strength = max(0.0, min(10.0, float(rec["normal_strength"])))
             enabled = db.enabled_keys_from_mask(rec["enabled_mask"])
+            op_row = rec["channels"].get("opacity")
+            if op_row and op_row[0] != "default":
+                enabled.add("opacity")
             arrays = db.decode_authoring_arrays(res, rec["channels"])
             for key in channels.CHANNEL_KEYS:
                 if key in enabled:
@@ -144,6 +163,7 @@ def load_library(scene) -> int:
                     if key != "albedo":
                         setattr(item, f"use_{key}", False)
             build_set_material(item, force=True)
+            palette.prime_canvas_baseline(item.albedo)
 
         if len(scene.mc_pbr_sets) > 0:
             idx = next(
@@ -157,6 +177,7 @@ def load_library(scene) -> int:
         _SUPPRESS_CALLBACKS = False
 
     _remove_unused_set_datablocks(scene, old_materials, old_images)
+    palette.load_used_colors_from_db(scene)
     from . import blocks
 
     blocks.recompute_all_block_resolutions(scene)
@@ -180,8 +201,6 @@ def on_set_normal_changed(item):
                 if same_struct(existing, item):
                     save_library(scene)
                     if int(scene.mc_pbr_active_index) == index:
-                        if update_normal_strength_nodes(item):
-                            return
                         build_set_material(item, force=True)
                         apply_active_set(scene)
                         apply_channel(scene, set_editor=False)
@@ -192,6 +211,7 @@ def on_set_normal_changed(item):
 
 def on_channel_usage_changed(item):
     """Enable/disable an authoring channel; allocate an in-memory image when turning on."""
+    global _SUPPRESS_CALLBACKS
     if _SUPPRESS_CALLBACKS:
         return
     try:
@@ -199,6 +219,16 @@ def on_channel_usage_changed(item):
             for index, existing in enumerate(scene.mc_pbr_sets):
                 if not same_struct(existing, item):
                     continue
+                if bool(getattr(item, "use_opacity", False)):
+                    allowed, reason = can_enable_opacity_on_set(scene, item)
+                    if not allowed:
+                        _SUPPRESS_CALLBACKS = True
+                        try:
+                            item.use_opacity = False
+                        finally:
+                            _SUPPRESS_CALLBACKS = False
+                        scene.mc_pbr_status = reason
+                        return
                 size = max(8, int(item.resolution or 32))
                 for key in channels.CHANNEL_KEYS:
                     if not channel_enabled(item, key):
@@ -211,7 +241,11 @@ def on_channel_usage_changed(item):
                 if int(scene.mc_pbr_active_index) == index:
                     build_set_material(item, force=True)
                     apply_active_set(scene)
-                    apply_channel(scene, set_editor=False)
+                    active_ch = getattr(scene, "mc_pbr_active_channel", "albedo")
+                    if not channel_enabled(item, active_ch):
+                        scene.mc_pbr_active_channel = "albedo"
+                    else:
+                        apply_channel(scene, set_editor=False)
                 return
     except Exception:
         traceback.print_exc()
@@ -232,7 +266,9 @@ def create_set(scene, name: str, resolution: int = 16):
         array = channels.default_array(key, resolution)
         setattr(item, key, create_or_update_memory_image(item.name, key, array))
 
+    palette.prime_canvas_baseline(item.albedo)
     item.material = build_set_material(item)
+    scene.mc_pbr_preview_target = "SET"
     scene.mc_pbr_active_index = len(scene.mc_pbr_sets) - 1
     scene.mc_pbr_last_resolution = str(resolution)
     save_library(scene)
@@ -257,14 +293,12 @@ def rename_set(scene, index: int, new_name: str):
         image = getattr(item, key, None)
         if image is None:
             continue
-        desired = "MC_{:s}_{:s}".format(
-            safe_filename(candidate), channels.BY_KEY[key]["label"]
-        )
+        desired = f"MC_{safe_filename(candidate)}_{channels.BY_KEY[key]['label']}"
         if bpy.data.images.get(desired) is None:
             image.name = desired
 
     if item.material is not None and item.material.name.startswith("MC_Preview_"):
-        desired_material = "MC_Preview_{:s}".format(safe_filename(candidate))
+        desired_material = f"MC_Preview_{safe_filename(candidate)}"
         if bpy.data.materials.get(desired_material) is None:
             item.material.name = desired_material
 
@@ -289,9 +323,9 @@ def duplicate_set(scene):
     _SUPPRESS_CALLBACKS = True
     try:
         for key in channels.CHANNEL_KEYS:
-            setattr(target, f"use_{key}", channel_enabled(source, key))
+            if key != "albedo":
+                setattr(target, f"use_{key}", channel_enabled(source, key))
         target.normal_mode = source.normal_mode
-        target.normal_strength = source.normal_strength
     finally:
         _SUPPRESS_CALLBACKS = False
 
@@ -355,6 +389,8 @@ def reset_channel(scene, key: str) -> bool:
         return False
     array = channels.default_array(key, max(8, int(item.resolution or 16)))
     write_pixels(image, array)
+    if key == "albedo":
+        palette.prime_canvas_baseline(image)
     save_library(scene)
     scene.mc_pbr_status = f"已重置通道 {key}"
     return True
@@ -366,8 +402,7 @@ def bake_normal_from_height(scene) -> bool:
         return False
     size = max(8, int(item.resolution or 16))
     height = channel_array(item, "height")[..., 0]
-    strength = max(0.0, float(item.normal_strength))
-    r, g, b = normal_from_height(height, size, strength, directx=False)
+    r, g, b = normal_from_height(height, size, channels.HEIGHT_SPAN, directx=False)
     array = np.ones((size, size, 4), dtype=np.float32)
     array[..., 0] = r
     array[..., 1] = g

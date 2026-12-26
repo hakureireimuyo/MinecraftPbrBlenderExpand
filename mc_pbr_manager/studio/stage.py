@@ -1,12 +1,12 @@
 """Scene-local, reusable material-preview stage; never replace the user's camera or world."""
+from __future__ import annotations
+
 import bpy
 from bpy_extras.view3d_utils import location_3d_to_region_2d, region_2d_to_location_3d
 from mathutils import Vector
 
-
+from ..domain.channels import FACE_SLOTS
 from . import stacks
-from .channels import FACE_SLOTS
-
 
 _VIEW = Vector((-4, 6, -3.5)).to_track_quat("-Z", "Y")
 _RIGHT = _VIEW @ Vector((1, 0, 0))
@@ -24,8 +24,14 @@ def _studio_collection(scene):
 
 def _mesh_for_role(collection, role):
     if collection:
-        return next((obj for obj in collection.objects
-                     if obj.type == "MESH" and obj.get(_ROLE) == role), None)
+        return next(
+            (
+                obj
+                for obj in collection.objects
+                if obj.type == "MESH" and obj.get(_ROLE) == role
+            ),
+            None,
+        )
     return None
 
 
@@ -33,7 +39,6 @@ def preview_cube(scene):
     cube = _mesh_for_role(_studio_collection(scene), "block")
     if cube is not None:
         return cube
-    # Older workbenches already have a manually laid out preview cube.
     legacy = scene.objects.get("MC_PreviewBlock")
     return legacy if legacy and legacy.type == "MESH" else None
 
@@ -63,19 +68,39 @@ def _studio_object(collection, data, role):
 
 
 def _make_cube(collection, scene, base):
-    vertices = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
-                (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]
-    faces = [(0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6),
-             (3, 0, 4, 7), (4, 5, 6, 7), (3, 2, 1, 0)]
+    vertices = [
+        (-1, -1, -1),
+        (1, -1, -1),
+        (1, 1, -1),
+        (-1, 1, -1),
+        (-1, -1, 1),
+        (1, -1, 1),
+        (1, 1, 1),
+        (-1, 1, 1),
+    ]
+    faces = [
+        (0, 1, 5, 4),
+        (1, 2, 6, 5),
+        (2, 3, 7, 6),
+        (3, 0, 4, 7),
+        (4, 5, 6, 7),
+        (3, 2, 1, 0),
+    ]
     cube = _studio_object(collection, _mesh("MC_PreviewBlock", vertices, faces), "block")
     if base:
         cube.location = base.location + Vector((0, 0, 1.1))
         if base.get(_ROLE) == "floor":
             cube.location -= 2.1 * _RIGHT
     else:
-        right = max(((obj.matrix_world @ Vector(corner)).x
-                     for obj in scene.objects if obj.type == "MESH" and obj != cube
-                     for corner in obj.bound_box), default=-14)
+        right = max(
+            (
+                (obj.matrix_world @ Vector(corner)).x
+                for obj in scene.objects
+                if obj.type == "MESH" and obj != cube
+                for corner in obj.bound_box
+            ),
+            default=-14,
+        )
         cube.location = (right + 14, 0, 1)
     return cube
 
@@ -85,7 +110,6 @@ def _ensure_floor(collection, base, center):
         return base
     mesh = _plane_mesh("MC_PreviewFloor", 9.0, 4.8)
     if base:
-        # Upgrade only the old managed pedestal; retain its object and material.
         old = base.data
         for mat in old.materials:
             mesh.materials.append(mat)
@@ -129,7 +153,6 @@ def remove_legacy_relief(scene):
 def _ensure_stacks(collection, floor, center):
     migrating = not collection.get(_REAR_ROW)
     if not floor.get(_REAR_ROW) and len(floor.data.vertices) == 4:
-        # Extend the floor behind the cube without changing its front-row anchors.
         if floor.data.users > 1:
             floor.data = floor.data.copy()
         for vertex in floor.data.vertices:
@@ -208,12 +231,31 @@ def ensure_studio(scene):
     return cube
 
 
+def _iter_screens(context):
+    seen = []
+    scr = getattr(context, "screen", None)
+    if scr is not None:
+        seen.append(scr)
+        yield scr
+    wm = getattr(context, "window_manager", None) or getattr(bpy.context, "window_manager", None)
+    if wm is not None:
+        for win in wm.windows:
+            if win.screen is not None and not any(win.screen == s for s in seen):
+                seen.append(win.screen)
+                yield win.screen
+
+
 def preview_area(context):
     if context.area and context.area.type == "VIEW_3D":
         return context.area
-    if context.screen:
-        return max((a for a in context.screen.areas if a.type == "VIEW_3D"),
-                   key=lambda a: a.width * a.height, default=None)
+    for screen in _iter_screens(context):
+        found = max(
+            (a for a in screen.areas if a.type == "VIEW_3D"),
+            key=lambda a: a.width * a.height,
+            default=None,
+        )
+        if found is not None:
+            return found
     return None
 
 
@@ -240,19 +282,26 @@ def _frame_objects(area, view, objects):
     center = region_2d_to_location_3d(window, view, midpoint, center)
     view.view_location = center
     margin = 0.72 if len(objects) == 1 else 0.90
-    view.view_distance *= max((max(xs) - min(xs)) / width,
-                              (max(ys) - min(ys)) / max(1, window.height)) / margin
+    view.view_distance *= (
+        max((max(xs) - min(xs)) / width, (max(ys) - min(ys)) / max(1, window.height))
+        / margin
+    )
     view.update()
     target = ((left + right) / 2, window.height / 2)
     view.view_location += center - region_2d_to_location_3d(window, view, target, center)
     view.update()
 
 
-def frame_studio(context, cube, *, cube_only=False, sample=None):
-    """Only adjust the invoking viewport, not other workspaces or render settings."""
-    area = context.area
-    if area is None or area.type != "VIEW_3D":
-        return
+def _window_for_area(context, target_area):
+    wm = getattr(context, "window_manager", None) or getattr(bpy.context, "window_manager", None)
+    if wm is not None:
+        for win in wm.windows:
+            if win.screen and any(a == target_area for a in win.screen.areas):
+                return win
+    return getattr(context, "window", None)
+
+
+def _frame_studio_in_area(context, area, cube, *, cube_only=False, sample=None):
     space = area.spaces.active
     context.view_layer.update()
     if space.local_view:
@@ -266,7 +315,6 @@ def frame_studio(context, cube, *, cube_only=False, sample=None):
             obj.select_set(False)
         cube.select_set(True)
         context.view_layer.objects.active = cube
-    # The label-to-swatch parenting lines would otherwise cross the artwork.
     space.overlay.show_relationship_lines = False
     space.shading.type = "MATERIAL"
     space.shading.use_scene_lights = False
@@ -280,6 +328,31 @@ def frame_studio(context, cube, *, cube_only=False, sample=None):
     if not cube_only:
         collection = _studio_collection(context.scene)
         if collection:
-            objects.extend(o for o in collection.objects if o.get(_ROLE, "").startswith(("stack_", "face_")))
+            objects.extend(
+                o
+                for o in collection.objects
+                if o.get(_ROLE, "").startswith(("stack_", "face_"))
+            )
     _frame_objects(area, region, objects)
     area.tag_redraw()
+
+
+def frame_studio(context, cube, *, cube_only=False, sample=None):
+    """Adjust the active or largest 3D Viewport, even when invoked from the MC PBR editor."""
+    if cube is None:
+        return
+    area = context.area if (context.area and context.area.type == "VIEW_3D") else preview_area(context)
+    if area is None or area.type != "VIEW_3D":
+        return
+    if context.area == area:
+        _frame_studio_in_area(context, area, cube, cube_only=cube_only, sample=sample)
+        return
+    window_reg = next((r for r in area.regions if r.type == "WINDOW"), None)
+    win = _window_for_area(context, area)
+    override_kwargs = {"area": area}
+    if window_reg is not None:
+        override_kwargs["region"] = window_reg
+    if win is not None:
+        override_kwargs["window"] = win
+    with context.temp_override(**override_kwargs):
+        _frame_studio_in_area(context, area, cube, cube_only=cube_only, sample=sample)

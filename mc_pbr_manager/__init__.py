@@ -1,30 +1,35 @@
-"""MC PBR Texture Set Manager (v3.0 Dual-SQLite Architecture).
+"""MC PBR Texture Set Manager (v3.2 Dual-SQLite Architecture).
 
 Pure in-memory painting backed by two isomorphic SQLite databases:
 - `library.sqlite` (`mc_pbr_library_db`): owns all work-in-progress, unassigned,
-  and finished material binary channel blobs.
+  and finished material binary channel blobs plus color swatch history.
 - `materials.sqlite` (`mc_pbr_game_db`): owns the official game block roster
   (`minecraft roster`) and receives atomically published face bindings + raw
   binary material channels for direct runtime loading without PNG transcoding.
 """
+from __future__ import annotations
+
 import traceback
-
-import bpy
-
-from . import core, props, relief, ui
 
 bl_info = {
     "name": "MC PBR Texture Set Manager",
-    "author": "Claude + user",
-    "version": (3, 0, 0),
+    "author": "siwei",
+    "version": (3, 2, 0),
     "blender": (5, 1, 0),
-    "location": "View3D > Sidebar > MC PBR",
-    "description": "Paint Minecraft PBR textures in memory and sync directly via SQLite binary databases",
+    "location": "Editor Type > MC PBR 工作台 (或 Window > 打开 MC PBR 工作台独立窗口)",
+    "description": "Standalone MC PBR editor with 4-bit grayscale palette, used-color swatches, and dual-SQLite sync",
     "category": "Material",
 }
 
+try:
+    import bpy  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - allows importing pure-Python subpackages in CLI/tests
+    bpy = None
+
 
 def _active_scene():
+    if bpy is None:
+        return None
     try:
         scene = getattr(bpy.context, "scene", None)
     except Exception:
@@ -39,7 +44,9 @@ def _active_scene():
     return None
 
 
-def _auto_setup():
+def _auto_setup() -> bool:
+    from . import core
+
     scene = _active_scene()
     if scene is None:
         return False
@@ -56,7 +63,11 @@ def _auto_setup_timer():
 
 
 def register():
-    props.register()
+    if bpy is None:
+        raise RuntimeError("MC PBR Texture Set Manager must be registered inside Blender")
+    from . import core, ui
+    from .studio import relief
+
     ui.register()
     core.register_handlers()
     relief.register()
@@ -69,11 +80,15 @@ def register():
 
 
 def unregister():
+    if bpy is None:
+        return
+    from . import core, ui
+    from .studio import relief
+
     relief.unregister()
     core.unregister_handlers()
     ui.unregister()
-    props.unregister()
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and bpy is not None:
     register()

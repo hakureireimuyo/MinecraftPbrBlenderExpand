@@ -1,9 +1,11 @@
 """Pure in-memory authoring images (backed by SQLite binary blobs, zero external image files)."""
+from __future__ import annotations
+
 import bpy
 import numpy as np
 
-from . import channels
-from .records import channel_enabled, safe_filename
+from ..domain import channels
+from ..domain.records import channel_enabled, safe_filename
 
 
 def read_pixels(img):
@@ -17,12 +19,58 @@ def read_pixels(img):
     return buffer.reshape(height, width, 4)
 
 
-def write_pixels(img, array: np.ndarray):
+def mark_image_clean(img, colorspace: str | None = None) -> None:
+    """Clear Blender's `IB_BITMAPDIRTY` (`is_dirty`) flag in-memory without writing external PNGs."""
+    if img is None:
+        return
+    if bool(getattr(img, "is_dirty", False)):
+        try:
+            if getattr(img, "filepath", ""):
+                img.filepath = ""
+            img.pack()
+        except Exception:
+            pass
+    if colorspace:
+        try:
+            if img.colorspace_settings.name != colorspace:
+                img.colorspace_settings.name = colorspace
+        except Exception:
+            pass
+
+
+def is_set_dirty(item) -> bool:
+    if item is None:
+        return False
+    for key in channels.CHANNEL_KEYS:
+        img = getattr(item, key, None)
+        if img is not None and bool(getattr(img, "is_dirty", False)):
+            return True
+    return False
+
+
+def mark_set_images_clean(item) -> None:
+    if item is None:
+        return
+    for key in channels.CHANNEL_KEYS:
+        img = getattr(item, key, None)
+        if img is not None:
+            mark_image_clean(img, channels.BY_KEY[key]["colorspace"])
+
+
+def mark_scene_images_clean(scene) -> None:
+    if scene is None:
+        return
+    for item in getattr(scene, "mc_pbr_sets", ()):
+        mark_set_images_clean(item)
+
+
+def write_pixels(img, array: np.ndarray, colorspace: str | None = None):
     height, width = array.shape[:2]
     if tuple(img.size) != (width, height):
         img.scale(width, height)
     img.pixels.foreach_set(np.ascontiguousarray(array, dtype=np.float32).ravel())
     img.update()
+    mark_image_clean(img, colorspace)
 
 
 def resize_nearest(array: np.ndarray, size: int) -> np.ndarray:
@@ -48,14 +96,14 @@ def channel_array(item, key: str) -> np.ndarray:
 
 
 def _desired_image_name(set_name: str, key: str) -> str:
-    return "MC_{:s}_{:s}".format(safe_filename(set_name), channels.BY_KEY[key]["label"])
+    return f"MC_{safe_filename(set_name)}_{channels.BY_KEY[key]['label']}"
 
 
 def _unique_image_name(base: str) -> str:
     name = base
     index = 2
     while bpy.data.images.get(name) is not None:
-        name = "{:s}_{:d}".format(base, index)
+        name = f"{base}_{index}"
         index += 1
     return name
 
@@ -75,9 +123,10 @@ def create_or_update_memory_image(set_name: str, key: str, array: np.ndarray, ex
         img = bpy.data.images.new(
             name, width=width, height=height, alpha=True, float_buffer=False
         )
-    img.colorspace_settings.name = channels.BY_KEY[key]["colorspace"]
+    cs = channels.BY_KEY[key]["colorspace"]
+    img.colorspace_settings.name = cs
     img.use_fake_user = True
-    write_pixels(img, array)
+    write_pixels(img, array, colorspace=cs)
     return img
 
 
