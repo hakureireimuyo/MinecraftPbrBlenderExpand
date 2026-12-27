@@ -60,16 +60,7 @@ def mesh_part(root, name, surfaces, materials):
     return obj
 
 
-def furnace_surfaces():
-    # Grid cuts define a stepped arch and a recessed vent. Only exposed surfaces become geometry.
-    cuts = ((0, 3, 4, 5, 11, 12, 13, 16), (0, 1, 3, 12, 16), (0, 2, 3, 8, 9, 10, 12, 14, 16))
-    solid = set()
-    for index in product(*(range(len(axis) - 1) for axis in cuts)):
-        x, y, z = (axis[i] for axis, i in zip(cuts, index))
-        arch = (3 <= x < 13 and 3 <= z < 8 or 4 <= x < 12 and z == 8 or 5 <= x < 11 and z == 9)
-        vent = 4 <= x < 12 and z == 12
-        if not ((arch and y < 12) or (vent and y < 3)):
-            solid.add(index)
+def exposed_faces(cuts, solid):
     for index in sorted(solid):
         for axis, sign in product(range(3), (-1, 1)):
             neighbour = list(index)
@@ -87,14 +78,60 @@ def furnace_surfaces():
             if sign < 0:
                 face.reverse()
             x, y, z = (axis_cuts[i] for axis_cuts, i in zip(cuts, index))
-            interior = face[0][axis] not in (0, 16)
-            material = 'soot' if interior else 'brick'
-            if interior and axis == 2 and sign > 0 and z == 2 and y >= 3:
-                material = 'embers'
-            if axis == 1 and y == 0 and z in (2, 10, 14):
-                material = 'iron'
-            yield (material, [((8 - p[0]) / 8, (8 - p[1]) / 8, p[2] / 8 - 1) for p in face],
-                   [(p[a] / 16, p[b] / 16) for p in face])
+            yield (x, y, z), axis, sign, face[0][axis], (
+                [((8 - p[0]) / 8, (8 - p[1]) / 8, p[2] / 8 - 1) for p in face],
+                [(p[a] / 16, p[b] / 16) for p in face])
+
+
+def furnace_surfaces():
+    cuts = ((0, 3, 4, 5, 11, 12, 13, 16), (0, 1, 3, 12, 16), (0, 2, 3, 8, 9, 10, 12, 14, 16))
+    solid = set()
+    for index in product(*(range(len(axis) - 1) for axis in cuts)):
+        x, y, z = (axis[i] for axis, i in zip(cuts, index))
+        arch = (3 <= x < 13 and 3 <= z < 8 or 4 <= x < 12 and z == 8 or 5 <= x < 11 and z == 9)
+        vent = 4 <= x < 12 and z == 12
+        if not ((arch and y < 12) or (vent and y < 3)):
+            solid.add(index)
+    for (_, y, z), axis, sign, plane, surface in exposed_faces(cuts, solid):
+        interior = plane not in (0, 16)
+        material = 'soot' if interior else 'brick'
+        if interior and axis == 2 and sign > 0 and z == 2 and y >= 3:
+            material = 'embers'
+        if axis == 1 and y == 0 and z in (2, 10, 14):
+            material = 'iron'
+        yield material, *surface
+
+
+def door_surfaces():
+    # A welded panel with four window openings and a raised latch on each side.
+    cuts = ((0, 2, 4, 7, 9, 12, 16), (0, 1, 2, 3), (0, 3, 5, 14, 16, 19, 23, 25, 29, 32))
+    solid = set()
+    for index in product(*(range(len(axis) - 1) for axis in cuts)):
+        x, y, z = (axis[i] for axis, i in zip(cuts, index))
+        window = x in (4, 9) and z in (19, 25)
+        if (y == 1 and not window) or (x == 2 and z == 14) or z == 3:
+            solid.add(index)
+    for (x, _, z), _, _, _, surface in exposed_faces(cuts, solid):
+        yield ('iron' if z == 3 or (x == 2 and z == 14) else 'timber'), *surface
+
+
+def build_furniture(context, materials):
+    scene = context.scene
+    door = assets.create_root(context, 'door', cells=(1, 2, 1), location=(-4, 2.5, 0))
+    panel = mesh_part(door, 'panel', list(door_surfaces()), materials)
+    # Keep the mesh in place while moving the Blender origin to the centre of the hinge.
+    hinge = assets.to_blender((3 / 32, 1., 3 / 32))
+    for vertex in panel.data.vertices:
+        vertex.co -= hinge
+    panel.location = hinge
+    context.view_layer.update()
+    assets.add_box(context, door, panel, 'COLLISION')
+    bench = assets.create_root(context, 'bench', cells=(2, 1, 1), location=(-1, -3, 0))
+    for name, bounds in [('seat', (0, 6, 2, 32, 8, 14)), ('back', (0, 8, 12, 32, 16, 14)),
+                         ('left', (2, 0, 3, 5, 6, 13)), ('right', (27, 0, 3, 30, 6, 13))]:
+        part = assets.add_cuboid(scene, bench, name, bounds, materials['timber'])
+        assets.add_box(context, bench, part, 'COLLISION')
+    return door, bench
 
 
 def saw_surfaces():
@@ -142,9 +179,7 @@ def build_scene(context, catalog):
     for bounds, owner in [(base, body), (blade_box, blade)]:
         assets._cuboid(scene, cutter, owner, 'SELECTION', 'Pick', *assets._corners(bounds))
     cutter.mc_model.follow_collision = False
-    door = assets.create_root(context, 'door', cells=(1, 2, 1), location=(-4, 2.5, 0))
-    panel = assets.add_cuboid(scene, door, 'panel', (0, 0, 0, 16, 32, 3), materials['timber'])
-    assets.add_box(context, door, panel, 'COLLISION')
+    build_furniture(context, materials)
     fence = assets.create_root(context, 'fence', location=(4, 2.5, 0))
     for name, bounds in [('post', (6, 0, 6, 10, 16, 10)), ('lower', (0, 4, 7, 16, 6, 9)),
                          ('upper', (0, 11, 7, 16, 13, 9))]:

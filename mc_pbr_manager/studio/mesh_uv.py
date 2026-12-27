@@ -46,6 +46,7 @@ def assign(context):
 
 
 STARTERS = {
+    'timber': (146, 94, 56),
     'torch': (129, 79, 42), 'stone_slab': (124, 124, 126), 'brick': (151, 124, 101),
     'soot': (61, 51, 48), 'embers': (247, 104, 33), 'iron': (104, 126, 144),
 }

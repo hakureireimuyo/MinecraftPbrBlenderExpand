@@ -14,6 +14,26 @@ CUSTOM = m.Model((m.Node('head', m.CENTER, (TRI,)),), (), (m.Box(m.FULL, 'head')
 
 
 class CodecTests(unittest.TestCase):
+    def test_occupied_cells_and_hinge_are_checked_in_both_poses(self):
+        panel = m.Node('panel', (3 / 32, 1., 3 / 32), (TRI,))
+        door = m.Model((panel,), (m.Box((0, 0, 0, 16, 32, 3), 'panel'),),
+                       cells=(1, 2, 1))
+        m.validate_game_model('door', door, 'block')
+        lamp = replace(LAMP, owner='panel', offset=(.5, .75, 0.))
+        lit = replace(door, lights=(lamp,))
+        m.validate_game_model('door', lit, 'block')
+        self.assertEqual(m.decode(m.encode({'door': lit}))['door'], lit)
+        for invalid in [replace(door, cells=(1, 1, 1)),
+                        replace(door, nodes=(replace(panel, name='wrong'),)),
+                        replace(door, nodes=(replace(panel, pivot=(.5, 1., .1)),)),
+                        replace(door, lights=(replace(lamp, offset=(.5, .75, .5)),)),
+                        replace(door, selection=(m.Box(m.FULL),))]:
+            with self.assertRaises(ValueError):
+                m.validate_game_model('door', invalid, 'block')
+        m.validate_game_model('bench', replace(CUSTOM, cells=(2, 1, 1)), 'block')
+        with self.assertRaisesRegex(ValueError, '占格'):
+            m.validate_game_model('bench', CUSTOM, 'block')
+
     def test_round_trip_is_deterministic_and_independent(self):
         door = replace(CUSTOM, cells=(1, 2, 1), selection=())
         original = {'stone': CUBE, 'torch': CUSTOM, 'door': door}

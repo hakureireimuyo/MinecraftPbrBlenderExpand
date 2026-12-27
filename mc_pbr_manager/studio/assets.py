@@ -239,13 +239,27 @@ def add_light(root, owner, position, *, bone='', light=None):
 
 def placement_matrix(root, direction=0):
     # Blender X/Z/-Y corresponds to game X/Y/Z. Rotate north to east clockwise from above.
+    rotation = Matrix.Rotation(-direction * pi / 2, 4, 'Z')
+    if root.mc_model.key == 'door' and root.mc_model.preview_open:
+        panel = next((o for o in members(root)
+                      if o.mc_model.role == 'PART' and o.mc_model.part_id == 'panel'), None)
+        if not panel:
+            raise ValueError('请将门板的节点 ID 设为 panel')
+        pivot = (root.matrix_world.inverted() @ panel.matrix_world).translation
+        return (rotation @ Matrix.Translation(pivot) @ Matrix.Rotation(-pi / 2, 4, 'Z')
+                @ Matrix.Translation(-pivot))
+    # Re-anchor the rotated footprint at its minimum game XYZ corner.
+    sx, _, sz = root.mc_model.cells
+    dx, dz = [(0, 0), (sz - 1, 0), (sx - 1, sz - 1), (0, sx - 1)][direction]
     x, y, z = root.mc_model.shift
     offset = Vector((x, -z, y)) * (UNIT / 16)
-    return (Matrix.Rotation(-direction * pi / 2, 4, 'Z') @ Matrix.Translation(offset)
+    return (Matrix.Translation(Vector((dx, -dz, 0)) * UNIT) @ rotation @ Matrix.Translation(offset)
             @ Matrix.Rotation(root.mc_model.tilt, 4, 'X'))
 
 
 def instantiate(context, root, *, instance=None, placement=None):
+    context.view_layer.update()
+    transform = placement_matrix(root, placement) if placement is not None else None
     root.mc_model.source.instance_offset = root.matrix_world.translation
     if instance is None:
         instance = _new(context.scene.collection, root.mc_model.key + ' 实例')
@@ -259,7 +273,7 @@ def instantiate(context, root, *, instance=None, placement=None):
     instance.mc_model.owner = root
     if placement is not None:
         loc = Matrix.Translation(context.scene.cursor.location)
-        instance.matrix_world = loc @ placement_matrix(root, placement) @ root.matrix_world.to_3x3().inverted().to_4x4()
+        instance.matrix_world = loc @ transform @ root.matrix_world.to_3x3().inverted().to_4x4()
     activate(context, instance)
     return instance
 

@@ -261,13 +261,22 @@ def roster(db_path):
 
 
 def _validate_placement(key, model):
-    # The other wall directions are quarter-turns around the vertical centre line.
+    origins = {'': CENTER, **{node.name: node.pivot for node in model.nodes}}
+    if key == 'door' and 'panel' not in origins:
+        raise ValueError('门需要名为 panel 的网格节点，请将物体原点放在铰链轴上')
     c, s = math.cos(model.tilt), math.sin(model.tilt)
+
     def check(pos):
-        x, y, z = (p - .5 for p in pos)
-        moved = (x, y * c - z * s, y * s + z * c)
-        if not all(-.500001 <= v + delta / 16 <= .500001 for v, delta in zip(moved, model.shift)):
-            raise ValueError(f'{key} 放置变换后超出占格，请调整倾角和偏移')
+        if key == 'door':
+            px, _, pz = origins['panel']
+            x, y, z = pos
+            moved = (px + pz - z, y, pz + x - px)
+        else:
+            x, y, z = (p - .5 for p in pos)
+            tilted = (x, y * c - z * s, y * s + z * c)
+            moved = (v + .5 + delta / 16 for v, delta in zip(tilted, model.shift))
+        if not all(-1e-6 <= v <= n + 1e-6 for v, n in zip(moved, model.cells)):
+            raise ValueError(f'{key} 放置变换后超出占格，请检查节点原点、倾角和偏移')
     from itertools import product
     for node in model.nodes:
         for tri in node.triangles:
@@ -276,7 +285,6 @@ def _validate_placement(key, model):
     for box in (*model.collision, *(model.selection or ())):
         for corner in product(*zip(box.bounds[:3], box.bounds[3:])):
             check(tuple(x / 16 for x in corner))
-    origins = {'': CENTER, **{node.name: node.pivot for node in model.nodes}}
     for light in model.lights:
         check(tuple(a + b for a, b in zip(origins[light.owner], light.offset)))
 
@@ -286,15 +294,16 @@ def material_names(models):
 
 
 def validate_game_model(key, model, mode):
-    if model.cells != (1, 1, 1):
-        raise ValueError(f"{key} 当前游戏只注册了单格方块，多格草稿请单独导出")
+    expected = {'door': (1, 2, 1), 'bench': (2, 1, 1)}.get(key, (1, 1, 1))
+    if model.cells != expected:
+        raise ValueError(f"{key} 的游戏占格需要 {expected}，收到 {model.cells}，请检查占格或另存草稿")
     if mode == 'cube' and model.nodes:
         raise ValueError(f"{key} 的透光渲染要求使用默认立方体")
     if key not in ('torch', 'stone_slab') and (any(model.shift) or model.tilt):
         raise ValueError(f"{key} 没有注册第二种放置方式")
-    if key in ('torch', 'stone_slab', 'furnace') and not model.nodes:
+    if key in ('torch', 'stone_slab', 'furnace', 'door', 'bench') and not model.nodes:
         raise ValueError(f"{key} 需要网格 + UV")
-    if key in ('torch', 'stone_slab'):
+    if key in ('torch', 'stone_slab', 'door'):
         _validate_placement(key, model)
 
 

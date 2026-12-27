@@ -25,6 +25,30 @@ def part(root, role, name=None):
                 and (name is None or o.mc_model.part_id == name))
 
 
+def check_placements(context, roots):
+    for key in ('door', 'bench'):
+        root = roots[key]
+        original = assets.export_model(context, root)
+        models.validate_game_model(key, original, 'block')
+        for opened in ([False, True] if key == 'door' else [False]):
+            root.mc_model.preview_open = opened
+            for direction in range(4):
+                instance = assets.instantiate(context, root, placement=direction)
+                context.view_layer.update()
+                corners = [assets.to_game(instance.matrix_world @ assets.to_blender(v[:3])
+                                          - context.scene.cursor.location)
+                           for node in original.nodes for tri in node.triangles for v in tri.corners]
+                size = original.cells[::-1] if direction % 2 else original.cells
+                for axis, n in zip(zip(*corners), size):
+                    check.assertGreaterEqual(min(axis), -1e-5)
+                    check.assertLessEqual(max(axis), n + 1e-5)
+                if key == 'door':
+                    thickness = zip(*corners)
+                    widths = [max(a) - min(a) for a in thickness]
+                    check.assertAlmostEqual(widths[0 if opened ^ bool(direction % 2) else 2], 3 / 16, places=5)
+        check.assertEqual(assets.export_model(context, root), original)
+
+
 def check_torch(context, root):
     scene = context.scene
     head = part(root, 'PART', 'body')
@@ -132,9 +156,13 @@ def exercise(context, folder, catalog, game):
     assets.instantiate(context, roots['furnace'], instance=inst)
     check.assertEqual(inst.instance_collection, roots['furnace'].mc_model.source)
     check.assertEqual(tuple(inst.location), (8., 7., 2.))
-    check.assertEqual(len(assets.roots(scene)), 7)
+    check.assertEqual(len(assets.roots(scene)), 8)
+    check_placements(context, roots)
     before = {k: assets.export_model(context, r) for k, r in roots.items()}
     check.assertEqual(before['door'].cells, (1, 2, 1))
+    check.assertEqual(before['door'].nodes[0].pivot, (3 / 32, 1., 3 / 32))
+    check.assertEqual(before['bench'].cells, (2, 1, 1))
+    check.assertEqual(len(before['bench'].collision), 4)
     check.assertEqual(before['stone_slab'].cells, (1, 1, 1))
     check.assertEqual(before['furnace'].collision[0].bounds, models.FULL)
     check.assertEqual(before['furnace'].kind, 'MESH')
@@ -152,7 +180,8 @@ def exercise(context, folder, catalog, game):
     check.assertEqual(Path(records.library_db_abs(scene)), folder / 'library.sqlite')
     # Only the experimental cutter borrows a block ID, inside the temporary project.
     part(roots['furnace'], 'LIGHT').data.energy = 57.
-    for key, temporary_id in [('furnace', 'furnace'), ('stonecutter', 'obsidian'), ('torch', 'torch'), ('stone_slab', 'stone_slab')]:
+    for key, temporary_id in [('furnace', 'furnace'), ('stonecutter', 'obsidian'), ('torch', 'torch'),
+                              ('stone_slab', 'stone_slab'), ('door', 'door'), ('bench', 'bench')]:
         root = roots[key]
         root.mc_model.key = temporary_id
         assets.activate(context, root)

@@ -59,6 +59,7 @@ class MCModelObject(bpy.types.PropertyGroup):
     cells: IntVectorProperty(name='占格 XYZ', size=3, min=1, max=15, default=(1, 1, 1), update=_guide,
                              description='游戏坐标，Y 为高度。与碰撞、选取框相互独立')
     show_cells: BoolProperty(name='占格轮廓', default=True, update=_guide)
+    preview_open: BoolProperty(name='预览开门', default=False)
     show_boxes: BoolProperty(name='显示框', default=True, update=_visibility)
     follow_collision: BoolProperty(name='选取沿用碰撞', default=True, update=_visibility)
     part_id: StringProperty(name='节点 ID')
@@ -267,10 +268,13 @@ class MCPBR_PT_assets(MCModelPanel, bpy.types.Panel):
         layout.prop(root.mc_model, 'kind', expand=True)
         if root.mc_model.kind == 'ENTITY':
             layout.label(text='骨架、动作和实体框保存在 .blend 中')
-        if root.mc_model.kind == 'MESH' and root.mc_model.key in ('torch', 'stone_slab', 'furnace'):
+        if root.mc_model.kind == 'MESH' and root.mc_model.key in ('torch', 'stone_slab', 'furnace', 'door', 'bench'):
             panel = layout.box()
             panel.label(text='放置预览 · 在游标处添加实例')
-            if root.mc_model.key != 'furnace':
+            if root.mc_model.key == 'door':
+                panel.prop(root.mc_model, 'preview_open')
+                panel.label(text='铰链轴取自 panel 物体原点')
+            if root.mc_model.key in ('torch', 'stone_slab'):
                 panel.prop(root.mc_model, 'shift', text='偏移 (1/16)')
                 panel.prop(root.mc_model, 'tilt')
             row = panel.row(align=True)

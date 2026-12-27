@@ -1,15 +1,15 @@
-# MC PBR Model and Texture Manager 5.0
+# MC PBR Model and Texture Manager 5.1
 
 在 Blender 5.1+ 中同时编辑多个模型、摆放实例、绘制九通道 PBR 材质，并绑定交互框和点光源。每个方块 ID 只制作一个模型。游戏负责记录每次放置的朝向、挂法和开关状态。
 
 **从这里开始** · [模型、材质与绑定操作](docs/models.md) · [像素绘制和调色](docs/workflow.md)
 
 1. 在配套的 RustMinecraft 中运行 `minecraft roster`。在 3D 视图中按 `N`，打开「MC PBR」，将游戏库指向 `assets/pbr/materials.sqlite`。
-2. 选择方块并载入模型，或在游标处新建整块、半砖、火把、网格或实体。使用「放置实例」反复布景。可直接预览墙挂火把、上半砖和四个朝向的熔炉。
+2. 选择方块并载入模型，或在游标处新建整块、半砖、火把、网格或实体。使用「放置实例」反复布景。可直接预览墙挂火把、上半砖、熔炉朝向、双格门的开关和长凳转向。
 3. 默认立方体边长 2 BU，正好对应游戏一格，使用六面配对。其他方块统一用网格、活动 UV 和原生材质槽。火把只用一张展开图，在自发光通道绘制发光区域。
 4. 设置占格，分别编辑碰撞和选取。点灯必须显式绑定。先保存 `.blend` 和 `library.sqlite`，再发布材质和模型。可用 `minecraft models` 校验模型库。
 
-5.0 配套 MCMD v2。使用新版游戏自带的完整模型库并重新同步名单。旧版 MCMD v1 无法直接载入，请保留旧工程和材质库。当前 34 个方块定义覆盖 48 个静态状态。熔炉已注册，门、栅栏、切石机仍为制作示例。程序可按节点和光源 ID 操控单个实例。骨架与实体专用框保留在 `.blend`。
+5.1 沿用 MCMD v2。请保留旧工程和材质库，换用带 `door` 与 `bench` 的完整游戏模型库并重新同步名单。36 个方块定义覆盖 60 个静态状态。栅栏和切石机仍为制作示例。程序可按节点和光源 ID 操控单个实例。骨架与实体专用框保留在 `.blend`。
 
 ---
 
@@ -111,7 +111,7 @@ blender -b --factory-startup --python-exit-code 1 --python scripts/build_example
 blender -b --factory-startup --python-exit-code 1 --python tests/blender_integration.py -- --game "$GAME" --models "$MODELS"
 ```
 
-打开 `examples.blend` 查看镂空炉膛、切石机、双格门、栅栏、火把、整块和半砖。`blocks.blend` 包含游戏已发布的全部静态模型。两个工程使用独立的相对路径，请连同配套文件夹一起移动。集成测试在临时项目借用已有状态验证发布，结束后自动清理。
+打开 `examples.blend` 查看镂空炉膛、切石机、双格门、长凳、栅栏、火把、整块和半砖。`blocks.blend` 包含游戏已发布的全部静态模型。两个工程使用独立的相对路径，请连同配套文件夹一起移动。集成测试在临时项目借用已有状态验证发布，结束后自动清理。
 
 ## 文档导航
 
