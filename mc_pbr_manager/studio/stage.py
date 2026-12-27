@@ -36,11 +36,7 @@ def _mesh_for_role(collection, role):
 
 
 def preview_cube(scene):
-    cube = _mesh_for_role(_studio_collection(scene), "block")
-    if cube is not None:
-        return cube
-    legacy = scene.objects.get("MC_PreviewBlock")
-    return legacy if legacy and legacy.type == "MESH" else None
+    return _mesh_for_role(_studio_collection(scene), "block")
 
 
 def _mesh(name, vertices, faces):
@@ -183,11 +179,7 @@ def upgrade_stack_layout(scene):
 
 
 def face_plane(scene, face):
-    plane = _mesh_for_role(_studio_collection(scene), "face_" + face)
-    if plane is not None:
-        return plane
-    legacy = scene.objects.get("MC_FacePlane_" + face.capitalize())
-    return legacy if legacy and legacy.type == "MESH" else None
+    return _mesh_for_role(_studio_collection(scene), "face_" + face)
 
 
 def _ensure_samples(scene, collection, center):

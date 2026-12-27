@@ -38,6 +38,8 @@ def apply_cube_material(item):
 
 def apply_block_preview(scene):
     """Assign block face materials (or the active standalone material) to the preview stage."""
+    if preview_cube(scene) is None:
+        return
     active = active_set(scene)
     block = active_block(scene)
     active_material = ensure_set_material(active) if active is not None else None
@@ -74,7 +76,7 @@ def apply_block_preview(scene):
         relief.sync(scene)
 
 
-def _assign_block_faces(mesh, face_materials):
+def _assign_block_faces(mesh, face_materials, transform=None):
     if len(mesh.materials) != len(face_materials):
         mesh.materials.clear()
         for material in face_materials:
@@ -85,7 +87,7 @@ def _assign_block_faces(mesh, face_materials):
                 mesh.materials[index] = material
     index_by_face = {face: index for index, face in enumerate(FACE_SLOTS)}
     for poly in mesh.polygons:
-        normal = poly.normal
+        normal = (transform @ poly.normal).normalized() if transform is not None else poly.normal
         if normal.z > 0.5:
             face = "top"
         elif normal.z < -0.5:
@@ -137,29 +139,25 @@ def set_canvas_image(scene, image):
 def set_image_editor(image) -> bool:
     if image is None:
         return False
-    screens = []
-    cur_screen = getattr(bpy.context, "screen", None)
-    if cur_screen is not None:
-        screens.append(cur_screen)
-    wm = getattr(bpy.context, "window_manager", None)
-    if wm is not None:
-        for win in wm.windows:
-            if win.screen is not None and win.screen not in screens:
-                screens.append(win.screen)
-    found = False
-    for screen in screens:
-        for area in screen.areas:
-            if area.type == "IMAGE_EDITOR":
-                space = area.spaces.active
-                try:
-                    space.image = image
-                    if hasattr(space, "mode"):
-                        space.mode = "PAINT"
-                    area.tag_redraw()
-                    found = True
-                except Exception:
-                    pass
-    return found
+    screen = getattr(bpy.context, "screen", None)
+    if not screen:
+        return False
+    for area in screen.areas:
+        if area.type != "IMAGE_EDITOR":
+            continue
+        space = area.spaces.active
+        if space.use_image_pin:
+            continue
+        if space.image is not None and not any(
+            getattr(item, key, None) == space.image for item in bpy.context.scene.mc_pbr_sets
+            for key in channels.CHANNEL_KEYS
+        ):
+            continue
+        space.image = image
+        space.mode = "PAINT"
+        area.tag_redraw()
+        return True
+    return False
 
 
 def apply_active_set(scene):
@@ -181,6 +179,20 @@ def apply_channel(scene, set_editor: bool = True):
     image = getattr(item, active_channel_key(scene), None)
     if image is None:
         return False
+    material = item.material
+    if material and material.node_tree:
+        nodes = material.node_tree.nodes
+        node = next((n for n in nodes if n.type == 'TEX_IMAGE' and n.image == image), None)
+        if node is None:
+            # Height and painted normals can both be enabled while only one feeds the shader.
+            node = nodes.new('ShaderNodeTexImage')
+            node.name = 'MC_Paint_' + active_channel_key(scene)
+            node.location = (-1500, -3200)
+            node.image = image
+            node.interpolation = 'Closest'
+        if node:
+            nodes.active = node
+            node.select = True
     if set_editor:
         return set_image_editor(image)
     return False

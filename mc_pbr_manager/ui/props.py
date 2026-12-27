@@ -303,6 +303,7 @@ def register():
         name="资产母库 (.sqlite)",
         description="独立存放所有已完成、未完成及未分配材质纯二进制通道数据的 SQLite 资产库",
         subtype="FILE_PATH",
+        options={"PATH_SUPPORTS_BLEND_RELATIVE"},
         default=records.DEFAULT_LIBRARY_DB,
         update=_on_library_db_changed,
     )
@@ -310,6 +311,7 @@ def register():
         name="游戏资源库 (.sqlite)",
         description="由游戏 minecraft roster 维护方块名单、由本插件发布已绑定材质二进制数据的运行时 SQLite 库",
         subtype="FILE_PATH",
+        options={"PATH_SUPPORTS_BLEND_RELATIVE"},
         default=records.DEFAULT_GAME_DB,
         update=_on_game_db_changed,
     )

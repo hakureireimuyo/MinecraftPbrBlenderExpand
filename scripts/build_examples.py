@@ -1,0 +1,209 @@
+"""Build a portable native Blender study scene or a full editable copy of the game library."""
+import argparse
+from itertools import product
+from math import cos, pi, sin
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import bpy
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mc_pbr_manager as addon
+from mc_pbr_manager.domain import blocks, models, texture_sets
+from mc_pbr_manager.storage.images import write_pixels
+from mc_pbr_manager.studio import assets
+
+
+def paint(scene, name, rgb, **values):
+    item = texture_sets.create_set(scene, name, 16)
+    pixels = np.ones((16, 16, 4), dtype=np.float32)
+    y, x = np.indices((16, 16))
+    grain = ((x * 7 + y * 11 + x * y * 3) % 17 - 8) / 255
+    if name == 'brick':
+        grain[(y % 4 == 0) | ((x + 4 * (y // 4)) % 8 == 0)] -= .13
+    pixels[:, :, :3] = np.clip(np.array(rgb) / 255 + grain[:, :, None], 0., 1.)
+    write_pixels(item.albedo, pixels)
+    for channel, amount in values.items():
+        setattr(item, 'use_' + channel, True)
+        pixels[:, :, :3] = amount
+        write_pixels(getattr(item, channel), pixels)
+    return item.material
+
+
+def mesh_part(root, name, surfaces, materials):
+    # Weld positions but keep loop UVs and material seams independent.
+    indices, faces = {}, []
+    for _, points, _ in surfaces:
+        faces.append([indices.setdefault(p, len(indices)) for p in points])
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(list(indices), [], faces)
+    mesh.update()
+    uv = mesh.uv_layers.new(name='Paint')
+    slots = {}
+    for face, (material, _, coords) in zip(mesh.polygons, surfaces):
+        if material not in slots:
+            slots[material] = len(slots)
+            mesh.materials.append(materials[material])
+        face.material_index = slots[material]
+        for index, coord in zip(face.loop_indices, coords):
+            uv.data[index].uv = coord
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.location = root.location
+    bpy.context.view_layer.update()
+    assets.attach(bpy.context.scene, root, obj, root, 'PART')
+    obj.mc_model.mapping = 'UV'
+    obj.mc_model.part_id = name
+    return obj
+
+
+def furnace_surfaces():
+    # Grid cuts define a stepped arch and a recessed vent. Only exposed surfaces become geometry.
+    cuts = ((0, 3, 4, 5, 11, 12, 13, 16), (0, 1, 3, 12, 16), (0, 2, 3, 8, 9, 10, 12, 14, 16))
+    solid = set()
+    for index in product(*(range(len(axis) - 1) for axis in cuts)):
+        x, y, z = (axis[i] for axis, i in zip(cuts, index))
+        arch = (3 <= x < 13 and 3 <= z < 8 or 4 <= x < 12 and z == 8 or 5 <= x < 11 and z == 9)
+        vent = 4 <= x < 12 and z == 12
+        if not ((arch and y < 12) or (vent and y < 3)):
+            solid.add(index)
+    for index in sorted(solid):
+        for axis, sign in product(range(3), (-1, 1)):
+            neighbour = list(index)
+            neighbour[axis] += sign
+            if tuple(neighbour) in solid:
+                continue
+            a, b = (axis + 1) % 3, (axis + 2) % 3
+            face = []
+            for u, v in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                corner = list(index)
+                corner[axis] += int(sign > 0)
+                corner[a] += u
+                corner[b] += v
+                face.append(tuple(cuts[i][k] for i, k in enumerate(corner)))
+            if sign < 0:
+                face.reverse()
+            x, y, z = (axis_cuts[i] for axis_cuts, i in zip(cuts, index))
+            interior = face[0][axis] not in (0, 16)
+            material = 'soot' if interior else 'brick'
+            if interior and axis == 2 and sign > 0 and z == 2 and y >= 3:
+                material = 'embers'
+            if axis == 1 and y == 0 and z in (2, 10, 14):
+                material = 'iron'
+            yield (material, [tuple(n / 8 - 1 for n in p) for p in face],
+                   [(p[a] / 16, p[b] / 16) for p in face])
+
+
+def saw_surfaces():
+    # Two UV islands for the sides of the toothed blade, a separate strip around its rim.
+    outline = [(r * cos(t), r * sin(t)) for i in range(25)
+               for t, r in [(pi * i / 24, .86 if i % 2 == 0 else .68)]]
+    for side in (-1, 1):
+        points = outline if side == -1 else outline[::-1]
+        yield ('iron', [(x, side / 16, z) for x, z in points],
+               [(.5 + x * .5, .5 + z * .5) for x, z in points])
+    for (x, z), (u, v) in zip(outline, outline[1:]):
+        yield ('edge', [(x, -1/16, z), (x, 1/16, z), (u, 1/16, v), (u, -1/16, v)],
+               [(0, 0), (0, 1/16), (1/8, 1/16), (1/8, 0)])
+
+
+def build_scene(context, catalog):
+    scene = context.scene
+    materials = {
+        'brick': paint(scene, 'brick', (151, 124, 101), roughness=.84),
+        'soot': paint(scene, 'soot', (61, 51, 48), roughness=.96),
+        'embers': paint(scene, 'embers', (247, 104, 33), emissive=.8),
+        'iron': paint(scene, 'iron', (104, 126, 144), metallic=.84, roughness=.41),
+        'edge': paint(scene, 'edge', (208, 215, 219), metallic=.95, roughness=.28),
+        'timber': paint(scene, 'timber', (146, 94, 56), roughness=.74),
+    }
+    for key, name in [('stone', 'brick'), ('jungle_log', 'timber'), ('glowstone', 'embers')]:
+        scene.mc_pbr_blocks[key].all_set = name
+    ok, message = blocks.publish_game_db(scene)
+    if not ok:
+        raise ValueError(message)
+    scene.cursor.location = (-1.25, 0, 0)
+    furnace = assets.create_root(context, 'furnace')
+    shell = mesh_part(furnace, 'shell', list(furnace_surfaces()), materials)
+    assets.add_box(context, furnace, furnace, 'COLLISION')
+    lamp = assets.add_light(furnace, shell, furnace.location + assets.to_blender((.5, .33, .77)))
+    lamp.data.color, lamp.data.energy, lamp.data.cutoff_distance = (1., .23, .04), 48., 9.
+    base = models.Part('base', 'stone', (0, 0, 0, 16, 8, 16))
+    blade_box = models.Box((1, 8, 7, 15, 15, 9), 'blade')
+    cutter = assets.import_model(context, 'stonecutter', models.Model((base,), (models.Box(base.bounds),)),
+                                 location=(1.25, 0, 0))
+    blade = mesh_part(cutter, 'blade', list(saw_surfaces()), materials)
+    # Separate selection covers the handle-height blade without raising the walking surface.
+    for box, owner in [(models.Box(base.bounds), cutter), (blade_box, blade)]:
+        assets._cuboid(scene, cutter, owner, 'SELECTION', 'Pick', *assets._corners(box.bounds))
+    cutter.mc_model.follow_collision = False
+    door = models.Part('panel', 'jungle_log', (0, 0, 0, 16, 32, 3))
+    assets.import_model(context, 'door', models.Model((door,), (models.Box(door.bounds),), cells=(1, 2, 1)),
+                        location=(-4, 2.5, 0))
+    rails = (models.Part('post', 'jungle_log', (6, 0, 6, 10, 16, 10)),
+             models.Part('lower', 'jungle_log', (0, 4, 7, 16, 6, 9)),
+             models.Part('upper', 'jungle_log', (0, 11, 7, 16, 13, 9)))
+    assets.import_model(context, 'fence', models.Model(rails, tuple(models.Box(p.bounds, p.name) for p in rails)),
+                        location=(4, 2.5, 0))
+    for x, key in [(-2, 'stone'), (0, 'torch[lit=true,mount=floor]'), (2, 'stone_slab')]:
+        assets.import_model(context, key, catalog[key], location=(x, 2.5, 0))
+    scene.cursor.location = (0, 0, 0)
+    for root in assets.roots(scene):
+        root.mc_model.show_boxes = root.mc_model.show_cells = False
+    assets.activate(context, shell)
+    return furnace, cutter
+
+
+def prepare(game, source, folder):
+    folder.mkdir(parents=True, exist_ok=False)
+    os.chdir(folder)
+    path = folder / 'assets/models/blocks.mcmodel'
+    path.parent.mkdir(parents=True)
+    shutil.copyfile(source, path)
+    subprocess.run([game, 'roster', '--output', folder / 'assets/pbr/materials.sqlite'], check=True)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    addon.register()
+    scene = bpy.context.scene
+    scene.mc_pbr_library_db = '//library.sqlite'
+    scene.mc_pbr_game_db = '//assets/pbr/materials.sqlite'
+    return models.read(path)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--game', type=Path, required=True, help='Path to the minecraft executable')
+    parser.add_argument('--models', type=Path, required=True, help='Game blocks.mcmodel')
+    parser.add_argument('--output', type=Path, required=True, help='New directory, separate from the game')
+    parser.add_argument('--all-states', action='store_true', help='Import the entire game catalog instead of examples')
+    args = parser.parse_args(argv)
+    if not bpy.app.background or bpy.data.filepath:
+        raise RuntimeError('Run in a fresh background Blender process with --factory-startup')
+    folder = args.output.resolve()
+    catalog = prepare(args.game.resolve(), args.models.resolve(), folder)
+    try:
+        context = bpy.context
+        if args.all_states:
+            for i, (key, model) in enumerate(catalog.items()):
+                root = assets.import_model(context, key, model, location=((i%8 - 3.5)*2.5, (i//8 - 2.5)*2.5, 0))
+                root.mc_model.show_cells = root.mc_model.show_boxes = False
+        else:
+            build_scene(context, catalog)
+        definitions = {r.mc_model.key: assets.export_model(context, r) for r in assets.roots(context.scene)}
+        if args.all_states:
+            if models.encode(definitions) != models.encode(catalog):
+                raise ValueError('Blender round trip changed the source library')
+        else:
+            for key, model in definitions.items():
+                models.write(folder / 'drafts' / (key + '.mcmodel'), {key: model})
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / ('blocks.blend' if args.all_states else 'examples.blend')))
+        print('Saved', len(definitions), 'definitions to', folder)
+    finally:
+        addon.unregister()
+
+
+if __name__ == '__main__':
+    main(sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else sys.argv[1:])

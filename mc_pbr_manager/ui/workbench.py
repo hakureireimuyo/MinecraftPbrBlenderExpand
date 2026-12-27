@@ -596,6 +596,8 @@ def _restore_draw_hook(cls, wrapper, orig):
 
 def _tick():
     try:
+        from .models import follow_active
+        follow_active()
         ensure_foreign_polls_wrapped()
         wm = getattr(bpy.context, "window_manager", None)
         if wm is None:

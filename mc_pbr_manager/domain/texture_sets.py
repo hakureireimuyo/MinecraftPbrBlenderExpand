@@ -1,6 +1,7 @@
 """SQLite-backed texture set asset library lifecycle and pure in-memory painting management."""
 from __future__ import annotations
 
+import hashlib
 import os
 import traceback
 
@@ -27,6 +28,7 @@ from .records import (
     active_set,
     can_enable_opacity_on_set,
     channel_enabled,
+    game_db_abs,
     library_db_abs,
     safe_filename,
     same_struct,
@@ -34,6 +36,28 @@ from .records import (
 )
 
 _SUPPRESS_CALLBACKS = False
+_BASELINES = {}
+_LOADED_LIBRARIES = {}
+
+
+def clear_session():
+    _BASELINES.clear()
+    _LOADED_LIBRARIES.clear()
+
+
+def _signature(record):
+    # Compare canonical encoded bytes, including toggles, without retaining another copy of the images.
+    return hashlib.blake2s(repr(record).encode()).digest()
+
+
+def _baseline(scene):
+    return _BASELINES.setdefault((scene.session_uid, library_db_abs(scene)), {})
+
+
+def publish_mesh_materials(scene, names):
+    if names:
+        save_library(scene)
+        db.publish_mesh_materials(library_db_abs(scene), game_db_abs(scene), names)
 
 
 def is_suppressing_callbacks() -> bool:
@@ -63,15 +87,26 @@ def _serialize_item_for_db(item) -> dict:
 
 
 def save_library(scene) -> int:
-    """Flush all in-memory painted channels of every texture set into `library.sqlite`."""
+    """Persist only edits made since this scene loaded or last saved the library."""
     if scene is None:
         return 0
     lib_path = library_db_abs(scene)
     used_colors = palette.scene_used_hex_list(scene)
     if len(scene.mc_pbr_sets) == 0 and not used_colors and not os.path.isfile(lib_path):
         return 0
-    records = [_serialize_item_for_db(item) for item in scene.mc_pbr_sets]
-    db.save_library_materials(lib_path, records, used_colors=used_colors)
+    baseline = _baseline(scene)
+    records = []
+    signatures = {}
+    for item in scene.mc_pbr_sets:
+        record = _serialize_item_for_db(item)
+        signature = _signature(record)
+        if baseline.get(item.name) != signature or not os.path.isfile(lib_path):
+            records.append(record)
+        signatures[item.name] = signature
+    if records or not os.path.isfile(lib_path):
+        db.save_library_materials(lib_path, records, used_colors=used_colors if not os.path.isfile(lib_path) else None)
+    baseline.clear()
+    baseline.update(signatures)
     mark_scene_images_clean(scene)
     return len(records)
 
@@ -85,6 +120,7 @@ def flush_dirty_sets(scene) -> int:
         return 0
     records = [_serialize_item_for_db(item) for item in dirty_items]
     db.upsert_library_materials(library_db_abs(scene), records)
+    _baseline(scene).update({r["name"]: _signature(r) for r in records})
     for item in dirty_items:
         mark_set_images_clean(item)
     return len(dirty_items)
@@ -102,7 +138,7 @@ def save_all_libraries() -> int:
 
 def _remove_unused_set_datablocks(scene, old_materials, old_images) -> None:
     for mat in old_materials:
-        if mat is not None and not any(item.material == mat for item in scene.mc_pbr_sets):
+        if mat is not None and mat.users == 0:
             try:
                 bpy.data.materials.remove(mat)
             except Exception:
@@ -113,6 +149,8 @@ def _remove_unused_set_datablocks(scene, old_materials, old_images) -> None:
         if any(getattr(item, k, None) == img for item in scene.mc_pbr_sets for k in channels.CHANNEL_KEYS):
             continue
         try:
+            if img.users > int(img.use_fake_user):
+                continue
             img.use_fake_user = False
             if img.users == 0:
                 bpy.data.images.remove(img)
@@ -129,6 +167,8 @@ def load_library(scene) -> int:
     prev = active_set(scene)
     prev_name = prev.name if prev is not None else ""
 
+    previous = {item.name: (item.material, {key: getattr(item, key) for key in channels.CHANNEL_KEYS})
+                for item in scene.mc_pbr_sets} if _LOADED_LIBRARIES.get(scene.session_uid, lib_path) == lib_path else {}
     old_materials = [item.material for item in scene.mc_pbr_sets]
     old_images = [
         getattr(item, key, None)
@@ -146,6 +186,8 @@ def load_library(scene) -> int:
             item = scene.mc_pbr_sets.add()
             item.name = unique_set_name(scene, rec["name"])
             item.resolution = res
+            old_mat, images = previous.get(item.name, (None, {}))
+            item.material = old_mat
             item.normal_mode = rec["normal_mode"] if rec["normal_mode"] in {"HEIGHT", "IMAGE"} else "HEIGHT"
             enabled = db.enabled_keys_from_mask(rec["enabled_mask"])
             op_row = rec["channels"].get("opacity")
@@ -154,7 +196,7 @@ def load_library(scene) -> int:
             arrays = db.decode_authoring_arrays(res, rec["channels"])
             for key in channels.CHANNEL_KEYS:
                 if key in enabled:
-                    img = create_or_update_memory_image(item.name, key, arrays[key])
+                    img = create_or_update_memory_image(item.name, key, arrays[key], existing=images.get(key))
                     setattr(item, key, img)
                     if key != "albedo":
                         setattr(item, f"use_{key}", True)
@@ -176,11 +218,17 @@ def load_library(scene) -> int:
     finally:
         _SUPPRESS_CALLBACKS = False
 
+    _LOADED_LIBRARIES[scene.session_uid] = lib_path
+    baseline = _baseline(scene)
+    baseline.clear()
+    baseline.update({item.name: _signature(_serialize_item_for_db(item)) for item in scene.mc_pbr_sets})
     _remove_unused_set_datablocks(scene, old_materials, old_images)
     palette.load_used_colors_from_db(scene)
     from . import blocks
 
     blocks.recompute_all_block_resolutions(scene)
+    from ..studio.assets import refresh_slots
+    refresh_slots(scene)
     apply_active_set(scene)
     return len(scene.mc_pbr_sets)
 

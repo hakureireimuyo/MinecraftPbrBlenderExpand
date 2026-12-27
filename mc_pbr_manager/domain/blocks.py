@@ -7,7 +7,7 @@ import bpy
 
 from ..storage import db
 from ..studio.preview import apply_active_set, apply_block_preview, focus_set_by_name
-from ..studio.stage import ensure_studio
+from ..studio.assets import refresh_slots
 from .records import (
     FACE_SLOTS,
     active_block,
@@ -23,6 +23,7 @@ from .records import (
     set_has_opacity,
 )
 
+_DRAFT_BASELINES = {}
 _ROSTER_GUARD = False
 _BLOCK_VALIDATION_GUARD = False
 _BLOCK_MODE_GUARD = False
@@ -78,11 +79,22 @@ def _scene_blocks_payload(scene) -> list[dict]:
     return result
 
 
+def clear_session():
+    _DRAFT_BASELINES.clear()
+
+
 def save_draft_roster(scene) -> None:
     if _ROSTER_GUARD or scene is None or len(scene.mc_pbr_blocks) == 0:
         return
     try:
-        db.save_draft_bindings(library_db_abs(scene), _scene_blocks_payload(scene))
+        path = library_db_abs(scene)
+        baseline = _DRAFT_BASELINES.setdefault((scene.session_uid, path), {})
+        changed = [b for b in _scene_blocks_payload(scene) if b != baseline.get(b["id"])]
+        if changed:
+            db.save_draft_bindings(path, changed)
+            for b in changed:
+                baseline[b["id"]] = b
+                refresh_slots(scene, b["id"])
     except Exception:
         traceback.print_exc()
 
@@ -113,6 +125,8 @@ def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
     if scene is None:
         return False, "没有活动场景"
 
+    from ..ui.models import load_states
+    load_states(scene)
     game_path = game_db_abs(scene)
     lib_path = library_db_abs(scene)
     ok, err, entries = db.load_merged_roster(game_path, lib_path, prefer_game=prefer_game)
@@ -146,6 +160,8 @@ def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
     finally:
         _ROSTER_GUARD = False
 
+    _DRAFT_BASELINES[scene.session_uid, lib_path] = {b["id"]: b for b in _scene_blocks_payload(scene)}
+    refresh_slots(scene)
     apply_block_preview(scene)
     if not ok:
         scene.mc_pbr_status = err
@@ -164,11 +180,15 @@ def publish_game_db(scene) -> tuple[bool, str]:
     if scene is None:
         return False, "没有活动场景"
     save_library(scene)
-    ok, msg = db.publish_to_game_db(
-        library_db_abs(scene),
-        game_db_abs(scene),
-        _scene_blocks_payload(scene),
-    )
+    save_draft_roster(scene)
+    path, game = library_db_abs(scene), game_db_abs(scene)
+    ok, error, merged = db.load_merged_roster(game, path)
+    if not ok:
+        return False, error
+    names = {slot.material for obj in scene.objects if obj.mc_model.role == 'PART'
+             and obj.mc_model.mapping == 'UV' for slot in obj.material_slots if slot.material}
+    used = {item.name for item in scene.mc_pbr_sets if item.material in names}
+    ok, msg = db.publish_to_game_db(path, game, merged, mesh_materials=used, from_drafts=True)
     scene.mc_pbr_status = msg
     if ok:
         load_roster(scene, prefer_game=True)
@@ -305,7 +325,6 @@ def create_material_for_active_block(scene, name: str = "", resolution: int = 16
     block = active_block(scene)
     if block is None:
         return None
-    ensure_studio(scene)
     bid = block_id_of(block)
     base_name = (name or "").strip() or bid or "material"
     item = create_set(scene, base_name, resolution)

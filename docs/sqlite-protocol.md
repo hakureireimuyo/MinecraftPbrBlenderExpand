@@ -2,7 +2,7 @@
 
 **数据协议** · [返回文档导航](README.md)
 
-本插件与 Rust 游戏运行时共享**完全相同的 SQLite 表结构（`format_version = 1`）与 9 通道原始像素二进制协议**，全链路不经过 PNG 编解码、OCIO 色彩空间转换或 JSON 清单。
+本插件与 Rust 游戏运行时共享**材质表结构（`format_version = 1`）与 9 通道原始像素二进制协议**，全链路不经过 PNG 编解码、OCIO 色彩空间转换或 JSON 清单。
 
 ---
 
@@ -13,12 +13,14 @@
    - 保存全部绘制中、半成品、未绑定及已完成的材质 9 通道数据、本地未发布的方块面配对草稿，以及 `meta.used_colors` 已用颜色历史（`#RRGGBB` 列表）。
 2. **游戏资源库（`materials.sqlite`，`meta.kind = 'pack'`）**
    - 默认路径 `//../pbr/materials.sqlite`。
-   - **游戏侧写入方块名册**：运行 `minecraft roster` 将游戏中已注册的非空气方块稳定字符串 ID 及半透明渲染管线标记（`block_roster.translucent`）无损增量同步至 `block_roster` 表。
+   - **游戏侧写入方块名册**：运行 `minecraft roster` 将已注册材质槽的稳定字符串 ID 及半透明渲染管线标记（`block_roster.translucent`）无损增量同步至 `block_roster` 表。
    - **插件侧原子发布**：插件只读同步 `block_roster` 名单（禁止自定义虚拟方块）；点击「发布到游戏」时，在单个 SQLite 事务内校验半透明合法性，并将有效面配对及**实际被引用的材质通道二进制行**同步写入 `materials.sqlite`（未绑定的草稿材质留在 `library.sqlite`）。
 
 > 两个 `.sqlite` 文件均属于二进制资产数据文件，在插件仓库与游戏代码仓库中均由 `.gitignore` 忽略，仅在构建游戏发行包时通过打包脚本校验并打入发行 ZIP。
 
 ---
+
+另外，游戏运行 `minecraft roster` 时在游戏库中刷新 `model_roster(state_key TEXT PRIMARY KEY, block_id TEXT NOT NULL, mode TEXT NOT NULL)`。插件只读此表，按 `parts`、`cube`、`procedural` 判断发布能力。UV 网格按名字直接引用 `materials`，可以与六面绑定共用材质。部件、框与光源见 [MCMD 协议](models.md)。
 
 ## 二、SQLite 表结构（DDL）
 

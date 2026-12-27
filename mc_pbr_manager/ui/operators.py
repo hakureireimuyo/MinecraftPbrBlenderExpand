@@ -1,5 +1,4 @@
 """Blender operators for texture sets, SQLite sync/publishing, channels, stage, and palettes."""
-from __future__ import annotations
 
 import traceback
 
@@ -223,7 +222,6 @@ class MCPBR_OT_material_for_block(bpy.types.Operator):
             if item is None:
                 self.report({"WARNING"}, "请先选择一个方块")
                 return {"CANCELLED"}
-            stage.frame_studio(context, stage.preview_cube(context.scene))
         except Exception:
             traceback.print_exc()
             self.report({"ERROR"}, "创建材质失败，查看系统控制台")

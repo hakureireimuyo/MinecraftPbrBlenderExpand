@@ -1,13 +1,15 @@
-# MC PBR Texture Set Manager (`v3.2`)
+# MC PBR Model and Texture Manager 4.0
 
-面向 **Blender 5.1+** 的 Minecraft 像素级 PBR 材质制作、调色、三维浮雕预览与**双 SQLite 二进制数据库同步**插件。
+在 Blender 5.1+ 里同时编辑多个方块、摆放实例、绘制九通道 PBR 材质，并为部件绑定交互框和点光源。游戏提供合法状态名单，模型由 Blender 制作和发布。
 
-全流程采用**纯内存画布（`bpy.types.Image`）+ 双同构 SQLite 二进制库（`format_version = 1`）**，不经过任何外部 PNG 文件读写、OCIO 色彩空间折损或 JSON 清单：
+**从这里开始** · [模型、材质与绑定操作](docs/models.md) · [像素绘制和调色](docs/workflow.md)
 
-- **独立编辑器入口**：在任意分栏左上角「编辑器类型」中选择 **`MC PBR 工作台`**（或通过顶部菜单 `Window > 打开 MC PBR 工作台独立窗口`），与 Blender 原生 `属性 (Properties)` 面板完全独立并存、随时无损切换。
-- **双调色板与 9 独立逻辑通道**：内置 16 级 **4 位灰度固定调色板**（附当前通道精确中性值一键复位）与 **已用颜色历史色板**（颜色画布落笔自动采集、支持吸管提取与 `library.sqlite` 持久化）；将 `Metallic` 与电介质 `F0`、`Color` 与 `Opacity` 彻底解耦为 9 个独立无损通道。
-- **三维预览台与有符号像素几何浮雕**：自动构建含标准方块、六面展平采样卡以及地铺/墙面/阶梯连续体素阵列的场景局部预览台，支持固定 `±1/64` 方块基准的像素法线与 Geometry Nodes 实体凹凸浮雕预览。
-- **官方方块名单约束与原子发布**：只读同步游戏资源库 `materials.sqlite` 中的真实方块 ID 与半透明渲染管线声明（严禁不透明方块绑定带 `opacity` 半透明通道的材质），一键将有效配对与被引用的材质二进制数据原子发布至游戏库。
+1. 在配套的 RustMinecraft 中运行 `minecraft roster`。在 3D 视图中按 `N`，打开「MC PBR」，将游戏库指向 `assets/pbr/materials.sqlite`。
+2. 选择状态，载入现有定义，或在游标处新建整块、半砖、空定义。使用「放置实例」反复布景。普通原生立方体边长 2 BU，正好对应游戏一格。
+3. 六面方盒复用已有方块贴图。复杂网格用活动 UV 和原生材质槽，编辑模式可按面指定 PBR 套装。一个模型可以同时使用两种部件。
+4. 设置占格，分别编辑碰撞和选取。点灯必须显式绑定。先保存 `.blend` 和 `library.sqlite`，再发布材质和模型。可用 `minecraft models` 校验模型库。
+
+默认游戏资产包含 44 个可编辑状态。门、栅栏、切石机和镂空熔炉提供建模示例，未注册的状态可保留为草稿。多格放置、动画和生物判定仍需游戏接入。
 
 ---
 
@@ -19,6 +21,7 @@ MinecraftPbrBlenderExpand/
 │   ├── __init__.py              # bl_info 元信息与插件生命周期入口
 │   ├── core.py                  # 统一领域与生命周期门面（Facade）
 │   ├── domain/                  # 领域模型与业务规则层
+│   │   ├── models.py            # MCMD 编解码、校验和局部合并发布
 │   │   ├── channels.py          # 9 通道规格、默认中性值与六面方位常量
 │   │   ├── records.py           # 场景状态查询、双库路径解析与半透明资格判定
 │   │   ├── texture_sets.py      # 材质资产 CRUD、脏画布增量刷盘与高度转法线烘焙
@@ -28,12 +31,14 @@ MinecraftPbrBlenderExpand/
 │   │   ├── images.py            # 纯内存 bpy.types.Image 像素读写与脏标记管理
 │   │   └── handlers.py          # Blender 保存/加载/撤销持久化生命周期钩子
 │   ├── studio/                  # 3D 预览台与几何浮雕层
+│   │   ├── assets.py / mesh_uv.py # 定义、实例、框、灯、材质槽与活动 UV
 │   │   ├── stage.py             # 场景局部预览台集合构建与 3D 视口相机聚焦
 │   │   ├── stacks.py            # 连续体素阵列几何生成（地铺 / 墙面 / 阶梯，无内部重合面）
 │   │   ├── materials.py         # Principled BSDF + 逐像素前向差分高度/切线法线节点图
 │   │   ├── preview.py           # 方块六面材质绑定与 Image Editor 绘制画布联动
 │   │   └── relief.py            # Geometry Nodes 有符号像素几何浮雕生成器
 │   └── ui/                      # 界面、属性、操作符与独立工作台层
+│       ├── models.py            # 3D 视图建模侧栏和显式绑定操作
 │       ├── props.py             # RNA PropertyGroup、UIList 与 Scene 属性注册
 │       ├── palette.py           # 4 位灰度色板、已用颜色追踪与自定义色块图标渲染
 │       ├── operators.py         # 材质/数据库/通道/预览/色板全部 Blender Operator
@@ -45,8 +50,11 @@ MinecraftPbrBlenderExpand/
 │   ├── sqlite-protocol.md       # 双 SQLite 表结构与 9 通道二进制编码规范
 │   └── workflow.md              # 美术制作、调色、预览与游戏联调完整工作流
 ├── scripts/
+│   ├── build_examples.py        # 生成可移植的示例工程或全状态工程
 │   └── package.py               # AST 静态导入校验与纯净 Blender 插件 ZIP 打包脚本
 ├── tests/
+│   ├── blender_integration.py    # Blender 与真实游戏可执行文件联调
+│   ├── test_models.py            # MCMD 与发布失败保护
 │   └── test_storage_and_domain.py # 纯 Python 单元测试（包结构、SQLite 协议、半透明拦截、体素几何）
 ├── pyproject.toml               # Python 工程元数据与检查配置
 ├── .editorconfig                # 跨编辑器编码与缩进规范
@@ -74,8 +82,8 @@ python scripts/package.py
 
 1. 打开 Blender，进入 `Edit > Preferences > Add-ons`。
 2. 点击右上角下拉菜单 `Install from Disk...`，选择 `dist/mc_pbr_manager.zip`。
-3. 启用 **Material: MC PBR Texture Set Manager**。
-4. 在任意编辑器左上角切换至 **`MC PBR 工作台`**，或点击顶部菜单 `Window > 打开 MC PBR 工作台独立窗口`。
+3. 启用 **Material: MC PBR Model and Texture Manager**。
+4. 在 3D 视图按 `N` 打开「MC PBR」。需要独立绘制时，可在任意编辑器左上角切换至 **`MC PBR 工作台`**，或点击顶部菜单 `Window > 打开 MC PBR 工作台独立窗口`。
 
 ---
 
@@ -89,6 +97,20 @@ python scripts/package.py --check-only
 ```
 
 ---
+
+## 生成示例与联调
+
+以下命令在插件仓库执行。请按实际位置设置 `GAME` 和 `MODELS`。每次生成使用一个新目录，脚本仅在该目录创建独立游戏库和模型副本。提供相同版本的 `bpy` Python 环境时也可直接用 Python 执行脚本。
+
+```bash
+GAME=/path/to/RustMinecraft/target/debug/minecraft
+MODELS=/path/to/RustMinecraft/assets/models/blocks.mcmodel
+blender -b --factory-startup --python-exit-code 1 --python scripts/build_examples.py -- --game "$GAME" --models "$MODELS" --output dist/examples
+blender -b --factory-startup --python-exit-code 1 --python scripts/build_examples.py -- --game "$GAME" --models "$MODELS" --output dist/blocks --all-states
+blender -b --factory-startup --python-exit-code 1 --python tests/blender_integration.py -- --game "$GAME" --models "$MODELS"
+```
+
+打开 `examples.blend` 查看镂空炉膛、切石机、双格门、栅栏、火把、整块和半砖。`blocks.blend` 包含游戏已发布的全部静态模型。两个工程使用独立的相对路径，请连同配套文件夹一起移动。集成测试在临时项目借用已有状态验证发布，结束后自动清理。
 
 ## 文档导航
 

@@ -1,4 +1,4 @@
-"""MC PBR Texture Set Manager (v3.2 Dual-SQLite Architecture).
+"""MC PBR Model and Texture Manager.
 
 Pure in-memory painting backed by two isomorphic SQLite databases:
 - `library.sqlite` (`mc_pbr_library_db`): owns all work-in-progress, unassigned,
@@ -12,12 +12,12 @@ from __future__ import annotations
 import traceback
 
 bl_info = {
-    "name": "MC PBR Texture Set Manager",
+    "name": "MC PBR Model and Texture Manager",
     "author": "siwei",
-    "version": (3, 2, 0),
+    "version": (4, 0, 0),
     "blender": (5, 1, 0),
-    "location": "Editor Type > MC PBR 工作台 (或 Window > 打开 MC PBR 工作台独立窗口)",
-    "description": "Standalone MC PBR editor with 4-bit grayscale palette, used-color swatches, and dual-SQLite sync",
+    "location": "3D View > Sidebar > MC PBR 或 Window > MC PBR 工作台",
+    "description": "Blender-native block models, instances, editable shapes, bound lights and nine-channel PBR painting",
     "category": "Material",
 }
 

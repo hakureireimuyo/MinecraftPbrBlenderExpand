@@ -8,7 +8,7 @@ import bpy
 
 from ..domain import blocks
 from ..domain.records import game_db_abs, upgrade_project_paths
-from ..domain.texture_sets import ensure_current_set, save_all_libraries
+from ..domain.texture_sets import clear_session, ensure_current_set, save_all_libraries
 from ..studio import relief
 from ..studio.preview import apply_active_set
 from ..studio.stage import upgrade_stack_layout
@@ -39,6 +39,8 @@ def _on_save_pre(*args):
 
 @bpy.app.handlers.persistent
 def _on_load_post(*args):
+    clear_session()
+    blocks.clear_session()
     relief.invalidate_caches()
     for scene in bpy.data.scenes:
         try:
@@ -73,6 +75,8 @@ def register_handlers():
 
 def unregister_handlers():
     global _HANDLERS_REGISTERED
+    clear_session()
+    blocks.clear_session()
     for handlers, callback in (
         (bpy.app.handlers.save_pre, _on_save_pre),
         (bpy.app.handlers.load_post, _on_load_post),

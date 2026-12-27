@@ -1,7 +1,7 @@
 [project]
 name = "mc-pbr-manager"
-version = "3.2.0"
-description = "Blender 5.1+ standalone MC PBR material authoring workbench backed by a dual-SQLite 9-channel binary architecture."
+version = "4.0.0"
+description = "Blender 5.1+ block modeling, bound lights, collision editing and nine-channel PBR painting."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }

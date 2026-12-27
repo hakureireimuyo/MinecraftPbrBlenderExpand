@@ -1,0 +1,75 @@
+"""Pure Python MCMD validation and publication tests."""
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from mc_pbr_manager.domain import models as m
+
+
+TRI = m.Triangle('锯刃', ((0., 0., 0., 0., 0.), (1., 0., 0., 1., 0.), (0., 1., 0., 0., 1.)))
+CUBE = m.Model((m.Part('body', 'stone', m.FULL),), (m.Box(m.FULL),))
+LAMP = m.Light('head', (0., .25, 0.), (1., .25, .125), 1., .125, 12., True)
+CUSTOM = m.Model((m.Part('head', 'stone', m.FULL, True, (TRI,)),), (), (m.Box(m.FULL, 'head'),), (LAMP,))
+
+
+class CodecTests(unittest.TestCase):
+    def test_round_trip_is_deterministic_and_independent(self):
+        door = replace(CUBE, cells=(1, 2, 1), selection=())
+        original = {'stone': CUBE, 'torch[lit=true,mount=floor]': CUSTOM, 'door': door}
+        data = m.encode(original)
+        self.assertEqual(m.decode(data), original)
+        self.assertEqual(m.encode(dict(reversed(list(original.items())))), data)
+        self.assertEqual(m.material_names(original), {'锯刃'})
+        self.assertIsNone(m.decode(data)['stone'].selection)
+        self.assertEqual(m.decode(data)['door'].selection, ())
+
+    def test_rejects_every_truncation_header_flags_and_trailing_data(self):
+        data = m.encode({'stone': CUSTOM})
+        for i in range(len(data)):
+            with self.assertRaises(ValueError):
+                m.decode(data[:i])
+        for index in (0, 4, 6, 10, 16, 19, 34, 40, -1):
+            changed = bytearray(data)
+            changed[index] = 254
+            with self.assertRaises(ValueError, msg=str(index)):
+                m.decode(bytes(changed))
+        with self.assertRaises(ValueError):
+            m.decode(data + b'x')
+        with self.assertRaisesRegex(ValueError, '重复'):
+            m.decode(data[:8] + b'\x02\x00' + data[10:] * 2)
+
+    def test_invalid_geometry_bindings_uv_and_lights_fail_closed(self):
+        for model in [replace(CUBE, cells=(1, 0, 1)), replace(CUBE, parts=CUBE.parts * 2),
+                      replace(CUBE, collision=(m.Box((0, 0, 0, 17, 1, 1)),)),
+                      replace(CUSTOM, lights=(replace(LAMP, owner='gone'),)),
+                      replace(CUSTOM, lights=(replace(LAMP, intensity=float('nan')),)),
+                      replace(CUSTOM, lights=(replace(LAMP, offset=(0., 1., 0.)),)),
+                      replace(CUSTOM, lights=(replace(LAMP, distance=17.),)),
+                      replace(CUSTOM, selection=(m.Box(m.FULL, 'missing'),))]:
+            with self.assertRaises(ValueError):
+                m.encode({'stone': model})
+        for corner in [(0., 0., 0., 0., 1.), (0., 1., 0., 1., 0.), (0., 1., 0., 1., float('inf'))]:
+            tri = replace(TRI, corners=(*TRI.corners[:2], corner))
+            with self.assertRaises(ValueError):
+                m.validate('stone', replace(CUSTOM, parts=(replace(CUSTOM.parts[0], triangles=(tri,)),)))
+
+    def test_partial_publish_is_atomic_and_validates_the_merged_library(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'models.mcmodel'
+            glass = replace(CUBE, parts=(m.Part('body', 'glass', m.FULL),))
+            states = {'glass': ('glass', 'cube'), 'stone': ('stone', 'parts'), 'water': ('water', 'procedural')}
+            m.write(path, {'glass': glass, 'stone': CUBE})
+            m.publish(path, {'stone': CUSTOM}, states)
+            self.assertEqual(m.read(path), {'glass': glass, 'stone': CUSTOM})
+            previous = path.read_bytes()
+            for changes in [{'stone': replace(CUBE, cells=(1, 2, 1))}, {'door': CUBE},
+                            {'glass': CUSTOM}, {'water': CUBE}, {}]:
+                with self.assertRaises(ValueError):
+                    m.publish(path, changes, states)
+            def fail():
+                raise RuntimeError('SQLite failure')
+            with self.assertRaises(RuntimeError):
+                m.publish(path, {'stone': CUBE}, states, publish_materials=fail)
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(list(path.parent.iterdir()), [path])

@@ -87,6 +87,37 @@ class DomainAndStacksTests(unittest.TestCase):
 
 
 class DualSqliteStorageTests(unittest.TestCase):
+    def test_partial_scene_saves_preserve_other_materials_drafts_and_game_only_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = str(Path(tmp) / "library #1.sqlite")
+            game = str(Path(tmp) / "game #1.sqlite")
+            record = _make_material_record
+            db.save_library_materials(lib, [record("brick"), record("blade")])
+            db.save_library_materials(lib, [record("soot")])
+            db.save_library_materials(game, [record("existing")])
+            stone = {"id": "stone", "mode": "all", "all": "brick", "faces": {}}
+            dirt = dict(stone, id="dirt", all="soot")
+            db.save_draft_bindings(lib, [stone])
+            db.save_draft_bindings(lib, [dirt])
+            db.save_draft_bindings(game, [dict(stone, all=""), dict(dirt, all=""),
+                                          dict(stone, id="other", all="existing")])
+            _, _, merged = db.load_merged_roster(game, lib)
+            self.assertEqual({b["id"]: b["all"] for b in merged},
+                             {"stone": "brick", "dirt": "soot", "other": "existing"})
+            ok, _ = db.publish_to_game_db(lib, game, merged, mesh_materials={"blade"}, from_drafts=True)
+            self.assertTrue(ok)
+            self.assertEqual({r["name"] for r in db.load_library_materials(game)},
+                             {"existing", "blade", "brick", "soot"})
+            with self.assertRaises(ValueError):
+                db.publish_mesh_materials(lib, game, {"missing"})
+            conn = db.open_readonly(lib)
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM block_roster").fetchone(), (2,))
+            finally:
+                conn.close()
+            db.delete_library_material(lib, "blade")
+            self.assertEqual({r["name"] for r in db.load_library_materials(lib)}, {"brick", "soot"})
+
     def test_schema_version_guard_and_used_color_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             lib_db = str(Path(tmp) / "library.sqlite")
