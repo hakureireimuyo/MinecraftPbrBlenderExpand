@@ -1,4 +1,4 @@
-"""MCMD v1. Pure Python so authoring tools can check a library without Blender."""
+"""MCMD v2. Pure Python so authoring tools can check a library without Blender."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ import struct
 from tempfile import NamedTemporaryFile
 from contextlib import closing
 
-VERSION = 1
+VERSION = 2
 MAX_BYTES = 8 * 1024 * 1024
 FULL = (0, 0, 0, 16, 16, 16)
 
@@ -23,12 +23,10 @@ class Triangle:
 
 
 @dataclass(frozen=True)
-class Part:
+class Node:
     name: str
-    material: str
-    bounds: tuple
-    emissive: bool = False
-    triangles: tuple = ()
+    pivot: tuple  # Blender object origin, in model space.
+    triangles: tuple
 
 
 @dataclass(frozen=True)
@@ -39,8 +37,9 @@ class Box:
 
 @dataclass(frozen=True)
 class Light:
+    name: str
     owner: str
-    offset: tuple  # Game axes, relative to the part centre or cell minimum.
+    offset: tuple  # Game axes, relative to the named object origin or root centre.
     rgb: tuple
     intensity: float
     radius: float
@@ -50,15 +49,21 @@ class Light:
 
 @dataclass(frozen=True)
 class Model:
-    parts: tuple
+    # No mesh nodes denotes the exact default cube, with its fixed body origin.
+    nodes: tuple = ()
     collision: tuple = ()
-    selection: tuple | None = None  # None follows collision. An empty tuple disables targeting.
+    selection: tuple | None = None
     lights: tuple = ()
-    cells: tuple = (1, 1, 1)  # Explicit occupied volume in game XYZ. Never derived from boxes.
+    cells: tuple = (1, 1, 1)
+    shift: tuple = (0., 0., 0.)  # Alternative placement, in sixteenths after rotation.
+    tilt: float = 0.  # Radians around game X through the first cell centre.
+
+    @property
+    def kind(self):
+        return 'MESH' if self.nodes else 'CUBE'
 
 
-def center(bounds):
-    return tuple((bounds[i] + bounds[i + 3]) / 32 for i in range(3))
+CENTER = (.5, .5, .5)
 
 
 def _bounds(values, cells):
@@ -67,14 +72,14 @@ def _bounds(values, cells):
         raise ValueError(f"方盒必须在声明的占格 {cells} 内且各边非空，收到 {values}")
 
 
-def _triangle(triangle, bounds):
+def _triangle(triangle, cells):
     if not triangle.material.strip() or len(triangle.material.encode()) > 255:
         raise ValueError("UV 网格需要命名的 PBR 材质")
     if len(triangle.corners) != 3:
         raise ValueError("三角形需要三个顶点")
     for v in triangle.corners:
         if (len(v) != 5 or not all(map(math.isfinite, v))
-                or not all(bounds[i] <= v[i] * 16 <= bounds[i + 3] for i in range(3))
+                or not all(0 <= v[i] <= cells[i] for i in range(3))
                 or max(abs(v[3]), abs(v[4])) > 4096):
             raise ValueError("网格顶点或 UV 越界")
     a, b, c = triangle.corners
@@ -86,43 +91,56 @@ def _triangle(triangle, bounds):
         raise ValueError("三角形 UV 面积为零，请在 Blender 中展开 UV")
 
 
+def _identifier(name, used):
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,63}", name) or name in used:
+        raise ValueError(f"程序控制 ID 无效或重复 {name!r}")
+
+
 def validate(key, model):
     if len(model.cells) != 3 or not all(type(v) is int and 1 <= v <= 15 for v in model.cells):
         raise ValueError(f"{key} 占格每轴必须为 1–15 的整数")
-    if not re.fullmatch(r"[a-z0-9_]+(?:\[[a-z0-9_=,]+\])?", key):
-        raise ValueError(f"无效的状态名 {key!r}")
+    if not re.fullmatch(r"[a-z0-9_]{1,255}", key):
+        raise ValueError(f"请填写方块 ID，朝向和亮灭由程序控制 {key!r}")
     selection = model.selection or ()
-    if not 1 <= len(model.parts) <= 64 or max(len(model.collision), len(selection)) > 64 or len(model.lights) > 16:
-        raise ValueError(f"{key} 需要 1–64 个部件，每类最多 64 个框和 16 盏灯")
-    origins = {"": (0., 0., 0.)}
-    if sum(len(part.triangles) for part in model.parts) > 2048:
-        raise ValueError(f"{key} 的静态网格超过 2048 个三角形")
-    for part in model.parts:
-        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,63}", part.name) or part.name in origins:
-            raise ValueError(f"{key} 部件 ID 无效或重复 {part.name!r}")
-        if not re.fullmatch(r"[a-z0-9_]+", part.material):
-            raise ValueError(f"{key}/{part.name} 缺少合法的材质槽")
-        _bounds(part.bounds, model.cells)
-        for triangle in part.triangles:
-            _triangle(triangle, part.bounds)
-        origins[part.name] = center(part.bounds)
+    if max(len(model.nodes), len(model.collision), len(selection)) > 64 or len(model.lights) > 16:
+        raise ValueError(f"{key} 最多 64 个网格节点，每类最多 64 个框和 16 盏灯")
+    if (len(model.shift) != 3 or not all(-16 <= v <= 16 for v in model.shift)
+            or not -math.pi / 2 - 1e-6 <= model.tilt <= math.pi / 2 + 1e-6):
+        raise ValueError(f"{key} 放置变换越界")
+    origins = {"": CENTER}
+    if not model.nodes:
+        if model.cells != (1, 1, 1) or any(model.shift) or model.tilt:
+            raise ValueError('默认立方体必须占一格且不带放置偏移')
+        origins['body'] = CENTER
+    if sum(len(node.triangles) for node in model.nodes) > 2048:
+        raise ValueError(f"{key} 的网格超过 2048 个三角形")
+    for node in model.nodes:
+        _identifier(node.name, origins)
+        if not node.triangles or len(node.pivot) != 3 or not all(-15 <= v <= 30 for v in node.pivot):
+            raise ValueError(f"{key}/{node.name} 网格为空或原点越界")
+        for triangle in node.triangles:
+            _triangle(triangle, model.cells)
+        origins[node.name] = node.pivot
     for obj in (*model.collision, *selection, *model.lights):
         if obj.owner not in origins:
             raise ValueError(f"{key} 引用了不存在的部件 {obj.owner!r}")
     for box in (*model.collision, *selection):
         _bounds(box.bounds, model.cells)
+    ids = set()
     for light in model.lights:
+        _identifier(light.name, ids)
+        ids.add(light.name)
         values = (*light.offset, *light.rgb, light.intensity, light.radius, light.distance)
         if (len(light.offset) != 3 or len(light.rgb) != 3 or not all(map(math.isfinite, values))
                 or not all(0 <= a + b <= n for a, b, n in zip(origins[light.owner], light.offset, model.cells))
                 or not all(0 <= x <= 1 for x in light.rgb) or not 0 <= light.intensity <= 10000
-                or not 0 <= light.radius <= light.distance or not 0 < light.distance <= 16):
+                or type(light.shadows) is not bool or not 0 <= light.radius <= light.distance or not 0 < light.distance <= 16):
             raise ValueError(f"{key} 点光源越界，请检查相对位置、颜色、功率、半径与范围（最多 16 格）")
 
 
 def encode(models):
     if not 1 <= len(models) <= 4096:
-        raise ValueError("模型库需要 1–4096 个状态")
+        raise ValueError("模型库需要 1–4096 个定义")
     out = bytearray(struct.pack("<4sHHH", b"MCMD", VERSION, 0, len(models)))
 
     def string(text):
@@ -136,23 +154,22 @@ def encode(models):
         validate(key, model)
         string(key)
         out.extend(model.cells)
-        out.extend((len(model.parts), len(model.collision),
+        out.extend((len(model.nodes), len(model.collision),
                     255 if model.selection is None else len(model.selection), len(model.lights)))
-        for part in model.parts:
-            string(part.name)
-            string(part.material)
-            out.extend(part.bounds)
-            out.append(int(part.emissive) | (2 if part.triangles else 0))
-            if part.triangles:
-                out.extend(struct.pack("<H", len(part.triangles)))
-                for tri in part.triangles:
-                    string(tri.material)
-                    for v in tri.corners:
-                        out.extend(struct.pack("<5f", *v))
+        if model.nodes:
+            out.extend(struct.pack('<4f', *model.shift, model.tilt))
+        for node in model.nodes:
+            string(node.name)
+            out.extend(struct.pack('<3fH', *node.pivot, len(node.triangles)))
+            for tri in node.triangles:
+                string(tri.material)
+                for v in tri.corners:
+                    out.extend(struct.pack("<5f", *v))
         for box in (*model.collision, *(model.selection or ())):
             string(box.owner)
             out.extend(box.bounds)
         for light in model.lights:
+            string(light.name)
             string(light.owner)
             out.extend(struct.pack("<9fB", *light.offset, *light.rgb, light.intensity,
                                    light.radius, light.distance, light.shadows))
@@ -184,41 +201,39 @@ def decode(data):
 
     magic, version, flags, count = struct.unpack("<4sHHH", take(10))
     if (magic, version, flags) != (b"MCMD", VERSION, 0) or not 1 <= count <= 4096:
-        raise ValueError("需要 MCMD v1 模型库，请检查版本、标志和状态数")
+        raise ValueError("需要 MCMD v2 模型库，请用新版插件重新导出模型定义")
     result = {}
     for _ in range(count):
         key = string()
         if key in result:
-            raise ValueError(f"重复的状态 {key}")
+            raise ValueError(f"重复的定义 {key}")
         cells = tuple(take(3))
         np, nc, ns, nl = take(4)
-        if not 1 <= np <= 64 or nc > 64 or (ns != 255 and ns > 64) or nl > 16:
+        if np > 64 or nc > 64 or (ns != 255 and ns > 64) or nl > 16:
             raise ValueError("模型部件、框或光源数量越界")
-        parts = []
+        nodes = []
+        placement = struct.unpack('<4f', take(16)) if np else (0.,) * 4
         remaining = 2048
         for _ in range(np):
-            name, slot, bounds, flags = string(), string(), tuple(take(6)), take(1)[0]
-            if flags & ~3:
-                raise ValueError("未知的部件标志位")
-            triangles = ()
-            if flags & 2:
-                count_tri = struct.unpack("<H", take(2))[0]
-                if not 1 <= count_tri <= remaining:
-                    raise ValueError("三角形数量越界")
-                remaining -= count_tri
-                triangles = tuple(Triangle(string(), tuple(struct.unpack("<5f", take(20))
-                                                           for _ in range(3))) for _ in range(count_tri))
-            parts.append(Part(name, slot, bounds, bool(flags & 1), triangles))
+            name = string()
+            *pivot, count_tri = struct.unpack('<3fH', take(14))
+            if not 1 <= count_tri <= remaining:
+                raise ValueError("三角形数量越界")
+            remaining -= count_tri
+            triangles = tuple(Triangle(string(), tuple(struct.unpack("<5f", take(20))
+                                                       for _ in range(3))) for _ in range(count_tri))
+            nodes.append(Node(name, tuple(pivot), triangles))
         boxes = []
         for _ in range(nc + (0 if ns == 255 else ns)):
             owner = string()
             boxes.append(Box(tuple(take(6)), owner))
         lights = []
         for _ in range(nl):
-            owner = string()
+            name, owner = string(), string()
             values = struct.unpack("<9f", take(36))
-            lights.append(Light(owner, values[:3], values[3:6], *values[6:], flag()))
-        model = Model(tuple(parts), tuple(boxes[:nc]), None if ns == 255 else tuple(boxes[nc:]), tuple(lights), cells)
+            lights.append(Light(name, owner, values[:3], values[3:6], *values[6:], flag()))
+        model = Model(tuple(nodes), tuple(boxes[:nc]), None if ns == 255 else tuple(boxes[nc:]), tuple(lights),
+                      cells, placement[:3], placement[3])
         validate(key, model)
         result[key] = model
     if pos != len(data):
@@ -235,15 +250,52 @@ def roster(db_path):
     """The game owns this table. Never create or modify it from Blender."""
     with closing(sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)) as conn:
         try:
-            return {key: (block, mode) for key, block, mode in conn.execute(
-                "SELECT state_key, block_id, mode FROM model_roster ORDER BY state_key"
-            )}
+            result = {}
+            for block, mode in conn.execute("SELECT DISTINCT block_id, mode FROM model_roster ORDER BY block_id"):
+                if mode not in ('block', 'cube', 'procedural') or block in result:
+                    raise ValueError('模型名单过期或有冲突，请重新运行 minecraft roster')
+                result[block] = mode
+            return result
         except sqlite3.OperationalError as exc:
             raise ValueError("缺少模型名单，请用新版 minecraft roster 更新游戏库") from exc
 
 
+def _validate_placement(key, model):
+    # The other wall directions are quarter-turns around the vertical centre line.
+    c, s = math.cos(model.tilt), math.sin(model.tilt)
+    def check(pos):
+        x, y, z = (p - .5 for p in pos)
+        moved = (x, y * c - z * s, y * s + z * c)
+        if not all(-.500001 <= v + delta / 16 <= .500001 for v, delta in zip(moved, model.shift)):
+            raise ValueError(f'{key} 放置变换后超出占格，请调整倾角和偏移')
+    from itertools import product
+    for node in model.nodes:
+        for tri in node.triangles:
+            for corner in tri.corners:
+                check(corner[:3])
+    for box in (*model.collision, *(model.selection or ())):
+        for corner in product(*zip(box.bounds[:3], box.bounds[3:])):
+            check(tuple(x / 16 for x in corner))
+    origins = {'': CENTER, **{node.name: node.pivot for node in model.nodes}}
+    for light in model.lights:
+        check(tuple(a + b for a, b in zip(origins[light.owner], light.offset)))
+
+
 def material_names(models):
-    return {t.material for m in models.values() for p in m.parts for t in p.triangles}
+    return {t.material for m in models.values() for node in m.nodes for t in node.triangles}
+
+
+def validate_game_model(key, model, mode):
+    if model.cells != (1, 1, 1):
+        raise ValueError(f"{key} 当前游戏只注册了单格方块，多格草稿请单独导出")
+    if mode == 'cube' and model.nodes:
+        raise ValueError(f"{key} 的透光渲染要求使用默认立方体")
+    if key not in ('torch', 'stone_slab') and (any(model.shift) or model.tilt):
+        raise ValueError(f"{key} 没有注册第二种放置方式")
+    if key in ('torch', 'stone_slab', 'furnace') and not model.nodes:
+        raise ValueError(f"{key} 需要网格 + UV")
+    if key in ('torch', 'stone_slab'):
+        _validate_placement(key, model)
 
 
 def publish(path, changes, states, *, publish_materials=None):
@@ -253,21 +305,13 @@ def publish(path, changes, states, *, publish_materials=None):
         raise ValueError("没有可发布的模型定义")
     models = read(path) if path.exists() else {}
     models.update(changes)
-    required = {k for k, (_, mode) in states.items() if mode in ("parts", "cube")}
+    required = {k for k, mode in states.items() if mode in ("block", "cube")}
     if set(models) != required:
         unknown = sorted(set(models) - required)
         missing = sorted(required - set(models))
         raise ValueError(f"模型与名单不匹配。未注册 {unknown[:3]}，缺少 {missing[:3]}。请先指定游戏自带的完整模型库")
-    materials = {block for block, mode in states.values() if mode == "parts"}
     for key, model in models.items():
-        block, mode = states[key]
-        if model.cells != (1, 1, 1):
-            raise ValueError(f"{key} 当前游戏只注册了单格状态，多格草稿请单独导出")
-        if mode == "cube":
-            if len(model.parts) != 1 or model.parts[0] != Part(model.parts[0].name, block, FULL):
-                raise ValueError(f"{key} 的透光渲染要求使用自身材质的完整方块")
-        elif any(part.material not in materials for part in model.parts):
-            raise ValueError(f"{key} 含未知或不支持的部件材质，请从不透明方块名单选择")
+        validate_game_model(key, model, states[key])
     if len(material_names(models)) > 128:
         raise ValueError("全库最多 128 套网格专用材质")
     write(path, models, before_replace=publish_materials)

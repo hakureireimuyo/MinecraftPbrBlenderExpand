@@ -3,7 +3,8 @@ import sqlite3
 from pathlib import Path
 
 import bpy
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, IntProperty, IntVectorProperty,
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty,
+                       IntProperty, IntVectorProperty,
                        PointerProperty, StringProperty)
 
 from ..domain import models, records
@@ -44,21 +45,25 @@ class MCModelObject(bpy.types.PropertyGroup):
     owner: PointerProperty(type=bpy.types.Object)
     source: PointerProperty(type=bpy.types.Collection)
     guide: PointerProperty(type=bpy.types.Object)
-    key: StringProperty(name='状态 ID')
+    key: StringProperty(name='模型 ID')
+    kind: EnumProperty(name='类型', items=(
+        ('CUBE', '默认立方体', '完整一格，六面投影与地形合并'),
+        ('MESH', '网格 + UV', '使用活动 UV 和 Blender 材质槽，节点原点用于程序旋转'),
+        ('ENTITY', '生物实体', '骨架及动作保存在 .blend 中'),
+    ), default='MESH')
+    shift: FloatVectorProperty(name='偏移 XYZ', size=3, min=-16., max=16.,
+                               description='旋转后的平移，游戏坐标，每单位为 1/16 格')
+    tilt: FloatProperty(name='倾角', subtype='ANGLE', min=-1.5707964, max=1.5707964,
+                        description='绕格心的游戏 X 轴旋转，北墙为基准')
+    light_id: StringProperty(name='光源 ID')
     cells: IntVectorProperty(name='占格 XYZ', size=3, min=1, max=15, default=(1, 1, 1), update=_guide,
                              description='游戏坐标，Y 为高度。与碰撞、选取框相互独立')
     show_cells: BoolProperty(name='占格轮廓', default=True, update=_guide)
     show_boxes: BoolProperty(name='显示框', default=True, update=_visibility)
     follow_collision: BoolProperty(name='选取沿用碰撞', default=True, update=_visibility)
-    part_id: StringProperty(name='部件 ID')
-    mapping: EnumProperty(name='几何', items=(
-        ('BOX', '六面方盒', '轴对齐方盒，1/16 格，按方块面投影'),
-        ('UV', '网格 + UV', '保留网格与活动 UV 层，按原生材质槽逐面导出'),
-    ), update=_preview)
-    material: StringProperty(name='游戏材质槽', update=_preview)
+    part_id: StringProperty(name='节点 ID')
     preview: BoolProperty(name='使用游戏六面材质预览', update=_preview,
                           description='替换此部件的材质槽，保留其余场景对象')
-    emissive: BoolProperty(name='无贴图时表面自发光')
     enabled: BoolProperty(name='启用绑定灯', default=True, update=_visibility)
 
 
@@ -73,7 +78,7 @@ def load_states(scene):
         states = models.roster(records.game_db_abs(scene))
     except (ValueError, sqlite3.Error):
         return
-    for key, (_, mode) in states.items():
+    for key, mode in states.items():
         if mode != 'procedural':
             entry = scene.mc_model_states.add()
             entry.name, entry.mode = key, mode
@@ -98,7 +103,7 @@ def _action(context, action):
     scene, obj = context.scene, context.active_object
     root = scene.mc_model_root
     key = scene.mc_model_key.strip()
-    if action in ('IMPORT', 'CUBE', 'LOWER', 'UPPER', 'EMPTY'):
+    if action in ('IMPORT', 'CUBE', 'SLAB', 'TORCH', 'EMPTY', 'ENTITY'):
         assets.from_template(context, key, action)
         return '已在 3D 游标处添加模型定义'
     if action == 'READ_DRAFT':
@@ -112,13 +117,15 @@ def _action(context, action):
         ok, message = blocks.load_roster(scene)
         if not ok or not scene.mc_model_states:
             raise ValueError('请先运行新版 minecraft roster，并指定游戏库')
-        return f'已同步 {len(scene.mc_model_states)} 个可编辑状态'
+        return f'已同步 {len(scene.mc_model_states)} 个可编辑方块'
     if not root or root.name not in scene.objects or root.mc_model.role != 'ROOT':
         raise ValueError('请先选择或创建模型定义')
     if action == 'FOCUS':
         assets.activate(context, root)
     elif action == 'SNAP':
         assets.snap_box(context, root, obj)
+    elif action in ('NORTH', 'EAST', 'SOUTH', 'WEST'):
+        assets.instantiate(context, root, placement=('NORTH', 'EAST', 'SOUTH', 'WEST').index(action))
     elif action in ('PLACE', 'SWITCH'):
         if action == 'SWITCH' and (not obj or obj.mc_model.role != 'INSTANCE'):
             raise ValueError('请选择要切换的实例')
@@ -154,22 +161,25 @@ def _action(context, action):
             changes[state] = assets.export_model(context, target)
         if action == 'CHECK':
             model = changes[root.mc_model.key]
+            registered = scene.mc_model_states.get(root.mc_model.key)
+            if registered:
+                models.validate_game_model(root.mc_model.key, model, registered.mode)
             selection = '沿用碰撞' if model.selection is None else str(len(model.selection))
-            triangles = sum(len(part.triangles) for part in model.parts)
-            return (f'占格 {model.cells}，部件 {len(model.parts)}，UV 三角形 {triangles}，'
+            triangles = sum(len(part.triangles) for part in model.nodes)
+            return (f'占格 {model.cells}，{model.kind} · 节点 {len(model.nodes)}，UV 三角形 {triangles}，'
                     f'碰撞 {len(model.collision)}，选取 {selection}，灯 {len(model.lights)}')
         if action == 'DRAFT':
             models.write(_draft_path(scene), changes)
             return '已导出独立模型草稿'
         states = models.roster(records.game_db_abs(scene))
         if action == 'PUBLISH' and sum(o.mc_model.key in changes for o in assets.roots(scene)) > 1:
-            raise ValueError('同一状态存在多个定义，请修正 ID 或改用实例')
+            raise ValueError('同一模型存在多个定义，请修正 ID 或改用实例')
         from ..domain import texture_sets
 
         def publish_uv():
             texture_sets.publish_mesh_materials(scene, models.material_names(changes))
         count = models.publish(assets.model_path(scene), changes, states, publish_materials=publish_uv)
-        return f'已发布 {count} 个模型状态，重启游戏后生效'
+        return f'已发布 {count} 个模型定义，重启游戏后生效'
     else:
         raise ValueError('未知的模型操作')
     return '已更新模型'
@@ -235,12 +245,12 @@ class MCPBR_PT_assets(MCModelPanel, bpy.types.Panel):
         layout.prop(scene, 'mc_pbr_game_db', text='游戏库')
         layout.prop(scene, 'mc_model_path', text='模型库', placeholder='游戏库同级的 ../models/blocks.mcmodel')
         row = layout.row(align=True)
-        row.prop_search(scene, 'mc_model_key', scene, 'mc_model_states', text='状态')
+        row.prop_search(scene, 'mc_model_key', scene, 'mc_model_states', text='方块')
         _button(row, 'SYNC', '', 'FILE_REFRESH')
         layout.prop(scene, 'mc_model_key', text='自填 ID')
-        _button(layout, 'IMPORT', '从游戏库载入此状态', 'IMPORT')
+        _button(layout, 'IMPORT', '从游戏库载入模型', 'IMPORT')
         row = layout.row(align=True)
-        for action, label in [('CUBE', '整块'), ('LOWER', '下半砖'), ('UPPER', '上半砖'), ('EMPTY', '空定义')]:
+        for action, label in [('CUBE', '整块'), ('SLAB', '半砖'), ('TORCH', '火把'), ('EMPTY', '网格'), ('ENTITY', '实体')]:
             _button(row, action, label)
         layout.separator()
         layout.prop(scene, 'mc_model_root', text='定义')
@@ -252,8 +262,23 @@ class MCPBR_PT_assets(MCModelPanel, bpy.types.Panel):
         _button(row, 'PLACE', '放置实例', 'DUPLICATE')
         if context.object and context.object.mc_model.role == 'INSTANCE':
             _button(row, 'SWITCH', '切换实例')
-        _button(layout, 'CLONE', '复制为上方状态')
+        _button(layout, 'CLONE', '复制为上方 ID')
         layout.prop(root.mc_model, 'key')
+        layout.prop(root.mc_model, 'kind', expand=True)
+        if root.mc_model.kind == 'ENTITY':
+            layout.label(text='骨架、动作和实体框保存在 .blend 中')
+        if root.mc_model.kind == 'MESH' and root.mc_model.key in ('torch', 'stone_slab', 'furnace'):
+            panel = layout.box()
+            panel.label(text='放置预览 · 在游标处添加实例')
+            if root.mc_model.key != 'furnace':
+                panel.prop(root.mc_model, 'shift', text='偏移 (1/16)')
+                panel.prop(root.mc_model, 'tilt')
+            row = panel.row(align=True)
+            if root.mc_model.key != 'stone_slab':
+                for direction, label in zip(('NORTH', 'EAST', 'SOUTH', 'WEST'), '北东南西'):
+                    _button(row, direction, label + ('墙' if root.mc_model.key == 'torch' else '向'))
+            else:
+                _button(row, 'NORTH', '上半砖')
         layout.label(text='游戏 XYZ · Y 向上 · 1 格 = 2 BU')
         layout.prop(root.mc_model, 'cells', text='占格')
         row = layout.row(align=True)
@@ -293,20 +318,18 @@ class MCPBR_PT_bind(MCModelPanel, bpy.types.Panel):
         box = layout.box()
         box.label(text=obj.name + (' → ' + meta.owner.name if meta.owner else ''))
         if meta.role == 'PART':
-            box.prop(meta, 'part_id')
-            box.prop(meta, 'mapping', expand=True)
-            if meta.mapping == 'BOX':
-                box.prop_search(meta, 'material', scene, 'mc_pbr_blocks', text='材质槽')
+            if root.mc_model.kind == 'CUBE':
                 box.prop(meta, 'preview')
                 _button(box, 'SNAP', '吸附到 1/16 格并刷新投影')
             else:
+                box.prop(meta, 'part_id')
                 box.label(text='使用活动 UV 层和原生材质槽')
                 box.template_list('MCPBR_UL_sets', 'uv_sets', scene, 'mc_pbr_sets',
                                   scene, 'mc_pbr_active_index', rows=3)
                 box.operator('mc_pbr.new_set', text='新建 PBR 材质', icon='ADD')
                 box.operator('mc_pbr.assign_uv', text='分配给所选面' if context.mode == 'EDIT_MESH' else '分配给整个部件')
-            box.prop(meta, 'emissive')
         elif meta.role == 'LIGHT' and obj.type == 'LIGHT' and obj.data.type == 'POINT':
+            box.prop(meta, 'light_id')
             box.prop(meta, 'enabled')
             for prop in ('color', 'energy', 'shadow_soft_size', 'use_custom_distance', 'cutoff_distance', 'use_shadow'):
                 box.prop(obj.data, prop)
@@ -369,8 +392,8 @@ def follow_active():
         scene.mc_model_root = root
     if obj.mc_model.role != 'PART':
         return
-    if obj.mc_model.mapping == 'BOX':
-        index = scene.mc_pbr_blocks.find(obj.mc_model.material)
+    if root and root.mc_model.kind == 'CUBE':
+        index = scene.mc_pbr_blocks.find(root.mc_model.key)
         if index >= 0 and index != scene.mc_pbr_active_block_index:
             scene.mc_pbr_active_block_index = index
     if obj.active_material:

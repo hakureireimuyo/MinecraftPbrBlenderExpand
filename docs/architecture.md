@@ -6,7 +6,7 @@
 
 ## 一、四层包结构与职责边界
 
-`ui/models.py` 把 3D 视图操作交给 `studio/assets.py`，通过对象指针、原生父级和集合实例组织各个定义。`studio/mesh_uv.py` 读取求值后网格、逐角 UV 和材质槽。`domain/models.py` 只处理静态记录、名单、校验和 MCMD 读写，可脱离 Blender 测试。保存工程时按场景记录变更，只更新改动的材质与方块配对。详细约定见[模型制作](models.md)。
+`ui/models.py` 把 3D 视图操作交给 `studio/assets.py`，通过对象指针、原生父级和集合实例组织各个定义。`studio/templates.py` 生成可直接编辑的火把。`studio/mesh_uv.py` 读取求值后网格、节点原点、逐角 UV 和材质槽。`domain/models.py` 按方块 ID 合并状态名单，校验几何、放置变换和绑定，并读写 MCMD v2，可脱离 Blender 测试。保存工程只更新改动的材质与方块配对。详细约定见[模型制作](models.md)。
 
 ```text
 ui/  (props, palette, operators, panels, workbench)

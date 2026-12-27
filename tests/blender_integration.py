@@ -27,7 +27,23 @@ def part(root, role, name=None):
 
 def check_torch(context, root):
     scene = context.scene
-    head = part(root, 'PART', 'head')
+    head = part(root, 'PART', 'body')
+    check.assertEqual(len([o for o in assets.members(root) if o.mc_model.role == 'PART']), 1)
+    check.assertEqual(len(head.material_slots), 1)
+    check.assertEqual(len(head.data.vertices), 16)
+    from mc_pbr_manager.storage.images import read_pixels
+    mask = read_pixels(records.set_by_name(scene, 'torch').emissive)
+    check.assertEqual(mask[:12, :, 0].max(), 0.)
+    check.assertEqual(mask[12:, :, 0].min(), 1.)
+    for direction in range(4):
+        instance = assets.instantiate(context, root, placement=direction)
+        check.assertEqual(instance.instance_collection, root.mc_model.source)
+        context.view_layer.update()
+        relative = instance.matrix_world.translation - scene.cursor.location
+        vertices = [relative + instance.matrix_world.to_3x3() @ v.co for v in head.data.vertices]
+        axis = direction % 2 == 1
+        contact = [v[int(not axis)] * (1 if direction < 2 else -1) for v in vertices]
+        check.assertAlmostEqual(max(contact), 1., places=5)
     lamp = part(root, 'LIGHT')
     check.assertEqual(lamp.mc_model.owner, head)
     check.assertEqual(lamp.parent, head)
@@ -48,9 +64,10 @@ def check_torch(context, root):
     check.assertTrue(model.selection)
     check.assertEqual(len(model.lights), 1)
     light = model.lights[0]
-    check.assertEqual(light.owner, 'head')
+    check.assertEqual(light.owner, 'body')
+    check.assertEqual(light.name, 'flame')
     check.assertAlmostEqual(light.intensity, 1.37, places=5)
-    for a, b in zip(light.offset, (0., .03125, 0.)):
+    for a, b in zip(light.offset, (0., .3125, 0.)):
         check.assertAlmostEqual(a, b, places=5)
     lamp.mc_model.enabled = False
     check.assertFalse(assets.export_model(context, root).lights)
@@ -89,14 +106,16 @@ def check_paint(context, cutter):
     texture_sets.load_library(scene)
     blade.scale.x = -1.
     m = assets.export_model(context, cutter)
-    check.assertTrue(m.parts[1].triangles)
-    check.assertEqual(models.material_names({'stonecutter': m}), {'iron', 'edge'})
-    blade.mc_model.mapping = 'BOX'
+    check.assertTrue(m.nodes[1].triangles)
+    check.assertEqual(models.material_names({'stonecutter': m}), {'brick', 'iron', 'edge'})
+    cutter.mc_model.kind = 'CUBE'
     with check.assertRaises(ValueError):
         assets.export_model(context, cutter)
-    blade.mc_model.mapping = 'UV'
+    cutter.mc_model.kind = 'MESH'
     old = blade.data.uv_layers.active
     blade.data.uv_layers.remove(old)
+    blade.data.update()
+    check.assertFalse(blade.data.uv_layers[:])
     with check.assertRaisesRegex(ValueError, 'UV'):
         assets.export_model(context, cutter)
 
@@ -107,7 +126,7 @@ def exercise(context, folder, catalog, game):
     check.assertFalse(scene.objects[:])
     build_scene(context, catalog)
     roots = {r.mc_model.key: r for r in assets.roots(scene)}
-    torch = 'torch[lit=true,mount=floor]'
+    torch = 'torch'
     scene.cursor.location = (8., 7., 2.)
     inst = assets.instantiate(context, roots['stone'])
     assets.instantiate(context, roots['furnace'], instance=inst)
@@ -118,8 +137,10 @@ def exercise(context, folder, catalog, game):
     check.assertEqual(before['door'].cells, (1, 2, 1))
     check.assertEqual(before['stone_slab'].cells, (1, 1, 1))
     check.assertEqual(before['furnace'].collision[0].bounds, models.FULL)
-    check.assertEqual(before['furnace'].parts[0].bounds, models.FULL)
-    check.assertTrue(before['furnace'].parts[0].triangles)
+    check.assertEqual(before['furnace'].kind, 'MESH')
+    check.assertEqual(before['stone_slab'].kind, 'MESH')
+    check.assertEqual(before['stone'].kind, 'CUBE')
+    check.assertTrue(before['furnace'].nodes[0].triangles)
     check.assertEqual(len(before['stonecutter'].selection), 2)
     project = str(folder / 'study.blend')
     bpy.ops.wm.save_as_mainfile(filepath=project)
@@ -129,9 +150,9 @@ def exercise(context, folder, catalog, game):
     after = {k: assets.export_model(context, r) for k, r in roots.items()}
     check.assertEqual(models.encode(before), models.encode(after))
     check.assertEqual(Path(records.library_db_abs(scene)), folder / 'library.sqlite')
-    # Borrow two registered states only in this temporary project.
-    roots['stone_slab'].mc_model.key = 'slab_reference'
-    for key, temporary_id in [('furnace', 'obsidian'), ('stonecutter', 'stone_slab')]:
+    # Only the experimental cutter borrows a block ID, inside the temporary project.
+    part(roots['furnace'], 'LIGHT').data.energy = 57.
+    for key, temporary_id in [('furnace', 'furnace'), ('stonecutter', 'obsidian'), ('torch', 'torch'), ('stone_slab', 'stone_slab')]:
         root = roots[key]
         root.mc_model.key = temporary_id
         assets.activate(context, root)
@@ -139,25 +160,53 @@ def exercise(context, folder, catalog, game):
     path = assets.model_path(scene)
     subprocess.run([game, 'models', path], check=True)
     changed = models.read(path)
-    check.assertEqual({k for k in changed if changed[k] != catalog[k]}, {'obsidian', 'stone_slab'})
+    check.assertEqual({k for k in changed if changed[k] != catalog[k]}, {'obsidian', 'furnace'})
     names = {r['name'] for r in db.load_library_materials(records.game_db_abs(scene))}
     check.assertLessEqual(models.material_names(changed), names)
     with check.assertRaises(ValueError):
         _action(context, 'PUBLISH_ALL')
     check.assertEqual(models.read(path), changed)
+    assets.activate(context, roots[torch])
+    shift = tuple(roots[torch].mc_model.shift)
+    roots[torch].mc_model.shift = (16, 0, 0)
+    with check.assertRaisesRegex(ValueError, '放置变换'):
+        _action(context, 'CHECK')
+    roots[torch].mc_model.shift = shift
+    _action(context, 'CHECK')
     check_torch(context, roots[torch])
     check_paint(context, roots['stonecutter'])
     scene.cursor.location = (0., 0., 0.)
-    native = assets.create_root(context, 'native')
+    native = assets.create_root(context, 'native', kind='CUBE')
     bpy.ops.mesh.primitive_cube_add()
     cube = context.object
     assets.attach(scene, native, cube, native, 'PART')
-    check.assertEqual(assets.export_model(context, native).parts[0].bounds, models.FULL)
+    cube.mc_model.part_id = 'renamed'
+    collision = assets.add_box(context, native, cube, 'COLLISION')
+    check.assertEqual(assets.export_model(context, native).kind, 'CUBE')
+    check.assertEqual(assets.export_model(context, native).collision[0].owner, 'body')
     cube.location.x += .005
     assets.snap_box(context, native, cube)
-    check.assertEqual(assets.export_model(context, native).parts[0].bounds, models.FULL)
+    with check.assertRaisesRegex(ValueError, '未对齐'):
+        assets.export_model(context, native)
+    assets.snap_box(context, native, collision)
+    assets.add_light(native, cube, assets.to_blender((.25, .75, .5)))
+    snapped = assets.export_model(context, native)
+    check.assertEqual(snapped.kind, 'CUBE')
+    check.assertEqual(snapped.collision[0].bounds, models.FULL)
+    for actual, expected in zip(snapped.lights[0].offset, (-.25, .25, 0.)):
+        check.assertAlmostEqual(actual, expected, places=6)
     mesh_uv.assign(context)
-    check.assertEqual(len(assets.export_model(context, native).parts[0].triangles), 12)
+    check.assertEqual(len(assets.export_model(context, native).nodes[0].triangles), 12)
+    for key, template in [('torch', 'TORCH'), ('stone_slab', 'SLAB')]:
+        material = records.set_by_name(scene, key).material
+        root = assets.from_template(context, key + '_preview', template)
+        check.assertEqual(part(root, 'PART').material_slots[0].material, material)
+        model = assets.export_model(context, root)
+        models.validate_game_model(key, model, 'block')
+        check.assertEqual(models.material_names({key: model}), {key})
+    entity = assets.from_template(context, 'creature', 'ENTITY')
+    with check.assertRaisesRegex(ValueError, '实体'):
+        assets.export_model(context, entity)
     print('PASS: Blender', bpy.app.version_string, 'scene, bindings, paint, instances, save/load, publication')
 
 

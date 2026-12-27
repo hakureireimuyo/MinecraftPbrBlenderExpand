@@ -185,8 +185,9 @@ def publish_game_db(scene) -> tuple[bool, str]:
     ok, error, merged = db.load_merged_roster(game, path)
     if not ok:
         return False, error
+    from ..studio.assets import root_of
     names = {slot.material for obj in scene.objects if obj.mc_model.role == 'PART'
-             and obj.mc_model.mapping == 'UV' for slot in obj.material_slots if slot.material}
+             and root_of(obj) and root_of(obj).mc_model.kind == 'MESH' for slot in obj.material_slots if slot.material}
     used = {item.name for item in scene.mc_pbr_sets if item.material in names}
     ok, msg = db.publish_to_game_db(path, game, merged, mesh_materials=used, from_drafts=True)
     scene.mc_pbr_status = msg

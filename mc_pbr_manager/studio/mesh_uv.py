@@ -1,7 +1,5 @@
-"""Blender loop UVs and material slots for non-box model parts."""
+"""Blender loop UVs and material slots for mesh models."""
 from __future__ import annotations
-
-from math import ceil, floor
 
 import bpy
 import bmesh
@@ -33,7 +31,10 @@ def assign(context):
         index = len(mesh.materials)
         mesh.materials.append(mat)
     obj.active_material_index = index
-    obj.mc_model.mapping = 'UV'
+    from .assets import root_of
+    root = root_of(obj)
+    if root.mc_model.kind == 'CUBE':
+        root.mc_model.kind = 'MESH'
     if context.mode == 'EDIT_MESH':
         for f in bm.faces:
             if f.select:
@@ -44,25 +45,68 @@ def assign(context):
             face.material_index = index
 
 
+STARTERS = {
+    'torch': (129, 79, 42), 'stone_slab': (124, 124, 126), 'brick': (151, 124, 101),
+    'soot': (61, 51, 48), 'embers': (247, 104, 33), 'iron': (104, 126, 144),
+}
+
+
+def starter_material(scene, name):
+    """Seed editable channels only when neither the studio nor game has this material."""
+    import numpy as np
+    from ..domain import texture_sets
+    from ..storage.images import write_pixels
+    item = texture_sets.create_set(scene, name, 16)
+    pixels = np.ones((16, 16, 4), dtype=np.float32)
+    pixels[:, :, :3] = np.array(STARTERS[name]) / 255
+    if name == 'torch':
+        pixels[12:, :, :3] = np.array((255, 188, 75)) / 255
+    write_pixels(item.albedo, pixels)
+    if name in ('torch', 'embers'):
+        item.use_emissive = True
+        pixels[:, :, :3] = .8 if name == 'embers' else 0
+        if name == 'torch':
+            pixels[12:, :, :3] = 1
+        write_pixels(item.emissive, pixels)
+    texture_sets.save_library(scene)
+    return item
+
+
 def ensure_materials(scene, model):
-    names = models.material_names({'model': model})
+    _ensure_named(scene, models.material_names({'model': model}))
+
+
+def template_material(scene, name):
+    _ensure_named(scene, {name})
+    return records.set_by_name(scene, name)
+
+
+def _ensure_named(scene, names):
     missing = names - {item.name for item in scene.mc_pbr_sets}
     if not missing:
         return
     from ..domain import texture_sets
-    source = {m['name']: m for m in db.load_library_materials(records.game_db_abs(scene))}
-    if missing - source.keys():
-        raise ValueError(f'缺少网格 PBR 材质 {sorted(missing - source.keys())}，请加载对应的资产库')
-    texture_sets.save_library(scene)
+    from pathlib import Path
     path = records.library_db_abs(scene)
+    game = records.game_db_abs(scene)
+    texture_sets.save_library(scene)
     existing = {m['name'] for m in db.load_library_materials(path)}
-    db.upsert_library_materials(path, [source[name] for name in sorted(missing - existing)])
-    texture_sets.load_library(scene)
+    source = {m['name']: m for m in db.load_library_materials(game)} if Path(game).is_file() else {}
+    unknown = missing - source.keys() - existing - STARTERS.keys()
+    if unknown:
+        raise ValueError(f'缺少网格 PBR 材质 {sorted(unknown)}，请加载对应的资产库')
+    imported = (missing - existing) & source.keys()
+    if imported:
+        db.upsert_library_materials(path, [source[name] for name in sorted(imported)])
+    if imported or missing & existing:
+        texture_sets.load_library(scene)
+    for name in sorted(missing - existing - source.keys()):
+        starter_material(scene, name)
 
 
 def build(scene, part, to_blender):
     vertices, faces, indices = [], [], {}
-    center = to_blender(models.center(part.bounds))
+    center = to_blender(part.pivot)
     for tri in part.triangles:
         face = []
         for v in tri.corners:
@@ -85,17 +129,6 @@ def build(scene, part, to_blender):
         for index, v in zip(face.loop_indices, tri.corners):
             uv.data[index].uv = (v[3], 1 - v[4])
     return mesh, center
-
-
-def _enclosure(triangles, cells):
-    points = [c for t in triangles for c in t.corners]
-    low, high = [], []
-    for i, limit in enumerate(cells):
-        values = [v[i] * 16 for v in points]
-        lo = min(floor(min(values)), limit * 16 - 1)
-        low.append(lo)
-        high.append(max(lo + 1, ceil(max(values))))
-    return (*low, *high)
 
 
 def extract(scene, root, obj, graph, to_game):
@@ -128,4 +161,4 @@ def extract(scene, root, obj, graph, to_game):
             u, v = uv[loop_index].uv
             corners.append((*xyz, u, 1. - v))
         triangles.append(models.Triangle(pbr[original], tuple(corners)))
-    return _enclosure(triangles, cells), tuple(triangles)
+    return models.Node(obj.mc_model.part_id, to_game(transform.translation), tuple(triangles))

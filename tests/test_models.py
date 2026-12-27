@@ -8,15 +8,15 @@ from mc_pbr_manager.domain import models as m
 
 
 TRI = m.Triangle('锯刃', ((0., 0., 0., 0., 0.), (1., 0., 0., 1., 0.), (0., 1., 0., 0., 1.)))
-CUBE = m.Model((m.Part('body', 'stone', m.FULL),), (m.Box(m.FULL),))
-LAMP = m.Light('head', (0., .25, 0.), (1., .25, .125), 1., .125, 12., True)
-CUSTOM = m.Model((m.Part('head', 'stone', m.FULL, True, (TRI,)),), (), (m.Box(m.FULL, 'head'),), (LAMP,))
+CUBE = m.Model(collision=(m.Box(m.FULL),))
+LAMP = m.Light('flame', 'head', (0., .25, 0.), (1., .25, .125), 1., .125, 12., True)
+CUSTOM = m.Model((m.Node('head', m.CENTER, (TRI,)),), (), (m.Box(m.FULL, 'head'),), (LAMP,))
 
 
 class CodecTests(unittest.TestCase):
     def test_round_trip_is_deterministic_and_independent(self):
-        door = replace(CUBE, cells=(1, 2, 1), selection=())
-        original = {'stone': CUBE, 'torch[lit=true,mount=floor]': CUSTOM, 'door': door}
+        door = replace(CUSTOM, cells=(1, 2, 1), selection=())
+        original = {'stone': CUBE, 'torch': CUSTOM, 'door': door}
         data = m.encode(original)
         self.assertEqual(m.decode(data), original)
         self.assertEqual(m.encode(dict(reversed(list(original.items())))), data)
@@ -29,7 +29,7 @@ class CodecTests(unittest.TestCase):
         for i in range(len(data)):
             with self.assertRaises(ValueError):
                 m.decode(data[:i])
-        for index in (0, 4, 6, 10, 16, 19, 34, 40, -1):
+        for index in (0, 4, 6, 10, 16, 19, 20, 21, 22, 39, 40, 57, -1):
             changed = bytearray(data)
             changed[index] = 254
             with self.assertRaises(ValueError, msg=str(index)):
@@ -40,7 +40,9 @@ class CodecTests(unittest.TestCase):
             m.decode(data[:8] + b'\x02\x00' + data[10:] * 2)
 
     def test_invalid_geometry_bindings_uv_and_lights_fail_closed(self):
-        for model in [replace(CUBE, cells=(1, 0, 1)), replace(CUBE, parts=CUBE.parts * 2),
+        for model in [replace(CUBE, cells=(1, 0, 1)), replace(CUSTOM, nodes=CUSTOM.nodes * 2),
+                      replace(CUSTOM, lights=(LAMP, LAMP)), replace(CUSTOM, tilt=float('nan')),
+                      replace(CUSTOM, nodes=(replace(CUSTOM.nodes[0], triangles=()),)),
                       replace(CUBE, collision=(m.Box((0, 0, 0, 17, 1, 1)),)),
                       replace(CUSTOM, lights=(replace(LAMP, owner='gone'),)),
                       replace(CUSTOM, lights=(replace(LAMP, intensity=float('nan')),)),
@@ -52,13 +54,20 @@ class CodecTests(unittest.TestCase):
         for corner in [(0., 0., 0., 0., 1.), (0., 1., 0., 1., 0.), (0., 1., 0., 1., float('inf'))]:
             tri = replace(TRI, corners=(*TRI.corners[:2], corner))
             with self.assertRaises(ValueError):
-                m.validate('stone', replace(CUSTOM, parts=(replace(CUSTOM.parts[0], triangles=(tri,)),)))
+                m.validate('stone', replace(CUSTOM, nodes=(replace(CUSTOM.nodes[0], triangles=(tri,)),)))
+
+    def test_model_keys_are_independent_of_gameplay_states(self):
+        with self.assertRaisesRegex(ValueError, '方块 ID'):
+            m.encode({'torch[lit=true,mount=floor]': CUSTOM})
+        with self.assertRaisesRegex(ValueError, '放置变换'):
+            m._validate_placement('torch', replace(CUSTOM, shift=(1., 0., 0.)))
+        self.assertEqual(m.decode(m.encode({'torch': CUSTOM}))['torch'].lights[0].name, 'flame')
 
     def test_partial_publish_is_atomic_and_validates_the_merged_library(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'models.mcmodel'
-            glass = replace(CUBE, parts=(m.Part('body', 'glass', m.FULL),))
-            states = {'glass': ('glass', 'cube'), 'stone': ('stone', 'parts'), 'water': ('water', 'procedural')}
+            glass = CUBE
+            states = {'glass': 'cube', 'stone': 'block', 'water': 'procedural'}
             m.write(path, {'glass': glass, 'stone': CUBE})
             m.publish(path, {'stone': CUSTOM}, states)
             self.assertEqual(m.read(path), {'glass': glass, 'stone': CUSTOM})

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from itertools import product
+from math import pi
 from pathlib import Path
 
 import bpy
@@ -122,10 +123,10 @@ def update_guide(root):
         guide.hide_viewport = not root.mc_model.show_cells
 
 
-def create_root(context, key, cells=(1, 1, 1), *, location=None):
+def create_root(context, key, cells=(1, 1, 1), *, location=None, kind='MESH'):
     scene = context.scene
     if not key.strip() or any(o.mc_model.key == key for o in roots(scene)):
-        raise ValueError("请填写唯一状态名。相同状态请添加实例")
+        raise ValueError("请填写唯一模型 ID。相同模型请添加实例")
     source = bpy.data.collections.new('MC ' + key)
     scene.collection.children.link(source)
     root = _new(source, key)
@@ -134,6 +135,7 @@ def create_root(context, key, cells=(1, 1, 1), *, location=None):
     root.mc_model.role = 'ROOT'
     root.mc_model.source = source
     root.mc_model.key = key
+    root.mc_model.kind = kind
     root.mc_model.cells = cells
     source.instance_offset = root.location
     guide = _new(scene.collection, '占格 ' + key)
@@ -151,10 +153,13 @@ def create_root(context, key, cells=(1, 1, 1), *, location=None):
 
 def apply_slot(scene, obj):
     """Only managed meshes with an explicit slot opt in to six-face material assignment."""
-    slot = obj.mc_model.material
+    root = root_of(obj)
+    if not root or root.mc_model.kind != 'CUBE':
+        return
+    slot = root.mc_model.key
     block = scene.mc_pbr_blocks.get(slot)
     if (not block or not obj.mc_model.preview or obj.type != 'MESH'
-            or obj.mc_model.mapping != 'BOX' or obj.mode != 'OBJECT'):
+            or obj.mode != 'OBJECT'):
         return
     mats = []
     for face in records.FACE_SLOTS:
@@ -171,7 +176,7 @@ def apply_slot(scene, obj):
 
 def refresh_slots(scene, slot=None):
     for obj in scene.objects:
-        if obj.mc_model.role == 'PART' and (slot is None or obj.mc_model.material == slot):
+        if obj.mc_model.role == 'PART' and (slot is None or (root_of(obj) and root_of(obj).mc_model.key == slot)):
             apply_slot(scene, obj)
 
 
@@ -199,21 +204,21 @@ def _corners(bounds):
     return [to_blender([v / 16 for v in xyz]) for xyz in (bounds[:3], bounds[3:])]
 
 
-def add_part(scene, root, part):
-    if part.triangles:
-        mesh, center = mesh_uv.build(scene, part, to_blender)
-        obj = _new(root.mc_model.source, part.name, mesh)
-        _bind(obj, root, 'PART')
-        obj.location = center
-        obj.mc_model.mapping = 'UV'
-    else:
-        obj = _cuboid(scene, root, root, 'PART', part.name, *_corners(part.bounds))
-    obj.mc_model.part_id = part.name
-    obj.mc_model.emissive = part.emissive
-    obj.mc_model.preview = not part.triangles
-    obj.mc_model.material = part.material
-    apply_slot(scene, obj)
+def add_cuboid(scene, root, name, bounds, material=None):
+    """A modeling shortcut. Partial boxes are ordinary editable meshes with loop UVs."""
+    obj = _cuboid(scene, root, root, 'PART', name, *_corners(bounds))
+    obj.mc_model.part_id = name
+    if root.mc_model.kind == 'CUBE':
+        obj.mc_model.preview = True
+        apply_slot(scene, obj)
+    elif material:
+        obj.data.materials.append(material)
     return obj
+
+
+def _lamp_id(root):
+    used = {o.mc_model.light_id for o in members(root) if o.mc_model.role == 'LIGHT'}
+    return next(name for i in range(len(used) + 1) if (name := 'light' if not i else f'light{i}') not in used)
 
 
 def add_light(root, owner, position, *, bone='', light=None):
@@ -225,13 +230,22 @@ def add_light(root, owner, position, *, bone='', light=None):
     data.cutoff_distance = (light.distance if light else 14.) * UNIT
     data.use_shadow = light.shadows if light else True
     obj = _new(root.mc_model.source, 'MC Point', data)
+    obj.mc_model.light_id = light.name if light else _lamp_id(root)
     _bind(obj, owner, 'LIGHT', bone=bone)
     bpy.context.view_layer.update()
     obj.matrix_world = Matrix.Translation(position)
     return obj
 
 
-def instantiate(context, root, *, instance=None):
+def placement_matrix(root, direction=0):
+    # Blender X/Z/-Y corresponds to game X/Y/Z. Rotate north to east clockwise from above.
+    x, y, z = root.mc_model.shift
+    offset = Vector((x, -z, y)) * (UNIT / 16)
+    return (Matrix.Rotation(-direction * pi / 2, 4, 'Z') @ Matrix.Translation(offset)
+            @ Matrix.Rotation(root.mc_model.tilt, 4, 'X'))
+
+
+def instantiate(context, root, *, instance=None, placement=None):
     root.mc_model.source.instance_offset = root.matrix_world.translation
     if instance is None:
         instance = _new(context.scene.collection, root.mc_model.key + ' 实例')
@@ -243,6 +257,9 @@ def instantiate(context, root, *, instance=None):
     instance.instance_collection = root.mc_model.source
     instance.mc_model.role = 'INSTANCE'
     instance.mc_model.owner = root
+    if placement is not None:
+        loc = Matrix.Translation(context.scene.cursor.location)
+        instance.matrix_world = loc @ placement_matrix(root, placement) @ root.matrix_world.to_3x3().inverted().to_4x4()
     activate(context, instance)
     return instance
 
@@ -250,15 +267,25 @@ def instantiate(context, root, *, instance=None):
 def import_model(context, key, model, location=None):
     models.validate(key, model)
     mesh_uv.ensure_materials(context.scene, model)
-    root = create_root(context, key, model.cells, location=location)
+    root = create_root(context, key, model.cells, location=location, kind=model.kind)
+    root.mc_model.shift = model.shift
+    root.mc_model.tilt = model.tilt
     root.mc_model.follow_collision = model.selection is None
     scene = context.scene
     owners = {'': root}
-    origins = {'': (0., 0., 0.)}
-    for index, part in enumerate(model.parts):
-        owners[part.name] = add_part(scene, root, part)
-        owners[part.name].mc_model.order = index
-        origins[part.name] = models.center(part.bounds)
+    origins = {'': models.CENTER}
+    if not model.nodes:
+        owners['body'] = add_cuboid(scene, root, 'body', models.FULL)
+        origins['body'] = models.CENTER
+    for index, node in enumerate(model.nodes):
+        mesh, pivot = mesh_uv.build(scene, node, to_blender)
+        obj = _new(root.mc_model.source, node.name, mesh)
+        _bind(obj, root, 'PART')
+        obj.location = pivot
+        obj.mc_model.part_id = node.name
+        obj.mc_model.order = index
+        owners[node.name] = obj
+        origins[node.name] = node.pivot
     for role, boxes in [('COLLISION', model.collision), ('SELECTION', model.selection or ())]:
         for index, box in enumerate(boxes):
             obj = _cuboid(scene, root, owners[box.owner], role, role, *_corners(box.bounds))
@@ -266,23 +293,33 @@ def import_model(context, key, model, location=None):
     for index, light in enumerate(model.lights):
         pos = tuple(a + b for a, b in zip(origins[light.owner], light.offset))
         obj = add_light(root, owners[light.owner], root.matrix_world @ to_blender(pos), light=light)
+        # Imported nodes have identity local axes. Keep offsets out of world-space f32 arithmetic.
+        x, y, z = light.offset
+        obj.location = Vector((x, -z, y)) * UNIT
         obj.mc_model.order = index
     context.view_layer.update()
     return root
 
 
 def from_template(context, key, template):
-    if template == 'EMPTY':
-        return create_root(context, key)
+    if template in ('EMPTY', 'ENTITY'):
+        return create_root(context, key, kind='ENTITY' if template == 'ENTITY' else 'MESH')
+    if template == 'TORCH':
+        from .templates import torch
+        return torch(context, key)
     if template == 'IMPORT':
         library = models.read(model_path(context.scene))
         if key not in library:
-            raise ValueError(f'模型库中没有 {key}，请选择合法状态')
+            raise ValueError(f'模型库中没有 {key}，请选择合法方块 ID')
         return import_model(context, key, library[key])
-    bounds = {'CUBE': models.FULL, 'LOWER': (0, 0, 0, 16, 8, 16), 'UPPER': (0, 8, 0, 16, 16, 16)}[template]
-    slot = key.split('[')[0]
-    part = models.Part('body', slot, bounds)
-    return import_model(context, key, models.Model((part,), (models.Box(bounds),)))
+    if template == 'CUBE':
+        return import_model(context, key, models.Model(collision=(models.Box(models.FULL),)))
+    item = mesh_uv.template_material(context.scene, 'stone_slab')
+    root = create_root(context, key)
+    root.mc_model.shift = (0., 8., 0.)
+    body = add_cuboid(context.scene, root, 'body', (0, 0, 0, 16, 8, 16), item.material)
+    add_box(context, root, body, 'COLLISION')
+    return root
 
 
 def _positioned(obj, root, depsgraph):
@@ -333,7 +370,10 @@ def attach(scene, root, obj, owner, role, bone=''):
     if role == 'PART' and not obj.mc_model.part_id:
         used = {o.mc_model.part_id for o in members(root)}
         obj.mc_model.part_id = next(f'part{i}' for i in range(1, len(used) + 2) if f'part{i}' not in used)
-        obj.mc_model.material = root.mc_model.key.split('[')[0]
+        if root.mc_model.kind == 'CUBE':
+            obj.mc_model.part_id = 'body'
+    if role == 'LIGHT' and not obj.mc_model.light_id:
+        obj.mc_model.light_id = _lamp_id(root)
     if role == 'LIGHT' and not obj.data.use_custom_distance:
         obj.data.use_custom_distance = True
         obj.data.cutoff_distance = 14 * UNIT
@@ -394,7 +434,7 @@ def _bounds(obj, root, depsgraph):
 def snap_box(context, root, obj):
     if (not obj or root_of(obj) != root or obj.type != 'MESH'
             or not (obj.mc_model.role in BOX_ROLES
-                    or (obj.mc_model.role == 'PART' and obj.mc_model.mapping == 'BOX'))):
+                    or (obj.mc_model.role == 'PART' and root.mc_model.kind == 'CUBE'))):
         raise ValueError('请选择当前模型的方盒或框')
     if obj.modifiers or obj.data.shape_keys:
         raise ValueError('请先应用修改器或形态键')
@@ -418,6 +458,8 @@ def export_model(context, root):
         raise ValueError('请先退出编辑模式，再校验或发布')
     context.view_layer.update()
     graph = context.evaluated_depsgraph_get()
+    if root.mc_model.kind == 'ENTITY':
+        raise ValueError('生物实体及骨骼动画请保存在 .blend 中，方块库不接收实体')
     objects = members(root)
     for obj in (root, *objects):
         if obj.mc_model.role == 'CELLS' or (obj.mc_model.role == 'LIGHT' and not obj.mc_model.enabled):
@@ -431,8 +473,12 @@ def export_model(context, root):
         if (meta.role in BOX_ROLES | {'PART', 'RIG', 'LIGHT'} and meta.owner in owners
                 and obj.parent != meta.owner):
             raise ValueError(f'{obj.name} 的显式绑定与父级不符，请重新绑定')
-    parts = []
-    origins = {root: (0., 0., 0.)}
+    nodes = []
+    cube = root.mc_model.kind == 'CUBE'
+    count = sum(obj.mc_model.role == 'PART' for obj in objects)
+    if not count or (cube and count != 1):
+        raise ValueError('默认立方体只接受一个完整方块，网格模型至少需要一个网格')
+    origins = {root: models.CENTER}
     for obj in objects:
         meta = obj.mc_model
         if meta.role == 'CELLS':
@@ -440,14 +486,14 @@ def export_model(context, root):
         if not meta.owner or obj.parent != meta.owner or root_of(meta.owner) != root:
             raise ValueError(f'{obj.name} 的显式绑定与父级不符，请重新绑定')
         if meta.role == 'PART':
-            if meta.mapping == 'UV':
-                bounds, triangles = mesh_uv.extract(context.scene, root, obj, graph, to_game)
-                slot = root.mc_model.key.split('[')[0]
+            if cube:
+                if _bounds(obj, root, graph) != models.FULL:
+                    raise ValueError('默认立方体须为完整的一格，复杂造型请改用网格 + UV')
+                origins[obj] = models.CENTER
             else:
-                bounds, triangles = _bounds(obj, root, graph), ()
-                slot = meta.material
-            parts.append(models.Part(meta.part_id, slot, bounds, meta.emissive, triangles))
-            origins[obj] = models.center(bounds)
+                node = mesh_uv.extract(context.scene, root, obj, graph, to_game)
+                nodes.append(node)
+                origins[obj] = node.pivot
         elif meta.role in ('RIG', 'HIT', 'HURT', 'TRIGGER') or obj.parent_type == 'BONE':
             raise ValueError(f'{obj.name} 是实体编辑对象，请保存在 .blend 中。当前游戏模型库尚不支持骨骼和实体事件')
     boxes = {'COLLISION': [], 'SELECTION': []}
@@ -459,7 +505,7 @@ def export_model(context, root):
         target = meta.owner
         if target not in origins:
             raise ValueError(f'{obj.name} 必须绑定根或部件')
-        owner = '' if target == root else target.mc_model.part_id
+        owner = '' if target == root else ('body' if cube else target.mc_model.part_id)
         if meta.role in boxes:
             if meta.role != 'SELECTION' or not root.mc_model.follow_collision:
                 boxes[meta.role].append(models.Box(_bounds(obj, root, graph), owner))
@@ -468,11 +514,21 @@ def export_model(context, root):
             data = lamp.data
             if lamp.type != 'LIGHT' or data.type != 'POINT' or not data.use_custom_distance:
                 raise ValueError(f'{obj.name} 必须是启用自定义距离的点光源')
-            pos = to_game(root.matrix_world.inverted() @ lamp.matrix_world.translation)
-            offset = tuple(a - b for a, b in zip(pos, origins[target]))
-            lights.append(models.Light(owner, offset, tuple(data.color), data.energy / WATTS,
+            # A cube's runtime origin is always the cell centre, even if the
+            # artist moved the Blender object origin independently of its mesh.
+            if lamp.constraints or (cube and target != root):
+                pos = to_game(root.matrix_world.inverted() @ lamp.matrix_world.translation)
+                offset = tuple(a - b for a, b in zip(pos, origins[target]))
+            else:
+                local = (lamp.matrix_parent_inverse @ lamp.matrix_basis).translation
+                parent = target.evaluated_get(graph)
+                axes = root.matrix_world.to_3x3().inverted() @ parent.matrix_world.to_3x3()
+                x, y, z = axes @ local
+                offset = tuple(v / UNIT if v else 0. for v in (x, z, -y))
+            lights.append(models.Light(meta.light_id, owner, offset, tuple(data.color), data.energy / WATTS,
                                        data.shadow_soft_size / UNIT, data.cutoff_distance / UNIT, data.use_shadow))
     selection = None if root.mc_model.follow_collision else tuple(boxes['SELECTION'])
-    model = models.Model(tuple(parts), tuple(boxes['COLLISION']), selection, tuple(lights), tuple(root.mc_model.cells))
+    model = models.Model(tuple(nodes), tuple(boxes['COLLISION']), selection, tuple(lights),
+                         tuple(root.mc_model.cells), tuple(root.mc_model.shift), root.mc_model.tilt)
     models.validate(root.mc_model.key, model)
     return model

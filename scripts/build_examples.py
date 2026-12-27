@@ -56,7 +56,6 @@ def mesh_part(root, name, surfaces, materials):
     obj.location = root.location
     bpy.context.view_layer.update()
     assets.attach(bpy.context.scene, root, obj, root, 'PART')
-    obj.mc_model.mapping = 'UV'
     obj.mc_model.part_id = name
     return obj
 
@@ -94,7 +93,7 @@ def furnace_surfaces():
                 material = 'embers'
             if axis == 1 and y == 0 and z in (2, 10, 14):
                 material = 'iron'
-            yield (material, [tuple(n / 8 - 1 for n in p) for p in face],
+            yield (material, [((8 - p[0]) / 8, (8 - p[1]) / 8, p[2] / 8 - 1) for p in face],
                    [(p[a] / 16, p[b] / 16) for p in face])
 
 
@@ -130,26 +129,28 @@ def build_scene(context, catalog):
     furnace = assets.create_root(context, 'furnace')
     shell = mesh_part(furnace, 'shell', list(furnace_surfaces()), materials)
     assets.add_box(context, furnace, furnace, 'COLLISION')
-    lamp = assets.add_light(furnace, shell, furnace.location + assets.to_blender((.5, .33, .77)))
+    lamp = assets.add_light(furnace, shell, furnace.location + assets.to_blender((.5, .33, .23)))
     lamp.data.color, lamp.data.energy, lamp.data.cutoff_distance = (1., .23, .04), 48., 9.
-    base = models.Part('base', 'stone', (0, 0, 0, 16, 8, 16))
-    blade_box = models.Box((1, 8, 7, 15, 15, 9), 'blade')
-    cutter = assets.import_model(context, 'stonecutter', models.Model((base,), (models.Box(base.bounds),)),
-                                 location=(1.25, 0, 0))
+    lamp.mc_model.light_id = 'fire'
+    base = (0, 0, 0, 16, 8, 16)
+    blade_box = (1, 8, 7, 15, 15, 9)
+    cutter = assets.create_root(context, 'stonecutter', location=(1.25, 0, 0))
+    body = assets.add_cuboid(scene, cutter, 'base', base, materials['brick'])
+    assets.add_box(context, cutter, body, 'COLLISION')
     blade = mesh_part(cutter, 'blade', list(saw_surfaces()), materials)
-    # Separate selection covers the handle-height blade without raising the walking surface.
-    for box, owner in [(models.Box(base.bounds), cutter), (blade_box, blade)]:
-        assets._cuboid(scene, cutter, owner, 'SELECTION', 'Pick', *assets._corners(box.bounds))
+    # The blade can rotate around its Blender origin without raising the walking surface.
+    for bounds, owner in [(base, body), (blade_box, blade)]:
+        assets._cuboid(scene, cutter, owner, 'SELECTION', 'Pick', *assets._corners(bounds))
     cutter.mc_model.follow_collision = False
-    door = models.Part('panel', 'jungle_log', (0, 0, 0, 16, 32, 3))
-    assets.import_model(context, 'door', models.Model((door,), (models.Box(door.bounds),), cells=(1, 2, 1)),
-                        location=(-4, 2.5, 0))
-    rails = (models.Part('post', 'jungle_log', (6, 0, 6, 10, 16, 10)),
-             models.Part('lower', 'jungle_log', (0, 4, 7, 16, 6, 9)),
-             models.Part('upper', 'jungle_log', (0, 11, 7, 16, 13, 9)))
-    assets.import_model(context, 'fence', models.Model(rails, tuple(models.Box(p.bounds, p.name) for p in rails)),
-                        location=(4, 2.5, 0))
-    for x, key in [(-2, 'stone'), (0, 'torch[lit=true,mount=floor]'), (2, 'stone_slab')]:
+    door = assets.create_root(context, 'door', cells=(1, 2, 1), location=(-4, 2.5, 0))
+    panel = assets.add_cuboid(scene, door, 'panel', (0, 0, 0, 16, 32, 3), materials['timber'])
+    assets.add_box(context, door, panel, 'COLLISION')
+    fence = assets.create_root(context, 'fence', location=(4, 2.5, 0))
+    for name, bounds in [('post', (6, 0, 6, 10, 16, 10)), ('lower', (0, 4, 7, 16, 6, 9)),
+                         ('upper', (0, 11, 7, 16, 13, 9))]:
+        rail = assets.add_cuboid(scene, fence, name, bounds, materials['timber'])
+        assets.add_box(context, fence, rail, 'COLLISION')
+    for x, key in [(-2, 'stone'), (0, 'torch'), (2, 'stone_slab')]:
         assets.import_model(context, key, catalog[key], location=(x, 2.5, 0))
     scene.cursor.location = (0, 0, 0)
     for root in assets.roots(scene):
@@ -178,7 +179,7 @@ def main(argv):
     parser.add_argument('--game', type=Path, required=True, help='Path to the minecraft executable')
     parser.add_argument('--models', type=Path, required=True, help='Game blocks.mcmodel')
     parser.add_argument('--output', type=Path, required=True, help='New directory, separate from the game')
-    parser.add_argument('--all-states', action='store_true', help='Import the entire game catalog instead of examples')
+    parser.add_argument('--all-models', action='store_true', help='Import the entire game catalog instead of examples')
     args = parser.parse_args(argv)
     if not bpy.app.background or bpy.data.filepath:
         raise RuntimeError('Run in a fresh background Blender process with --factory-startup')
@@ -186,20 +187,21 @@ def main(argv):
     catalog = prepare(args.game.resolve(), args.models.resolve(), folder)
     try:
         context = bpy.context
-        if args.all_states:
+        if args.all_models:
             for i, (key, model) in enumerate(catalog.items()):
                 root = assets.import_model(context, key, model, location=((i%8 - 3.5)*2.5, (i//8 - 2.5)*2.5, 0))
                 root.mc_model.show_cells = root.mc_model.show_boxes = False
         else:
             build_scene(context, catalog)
         definitions = {r.mc_model.key: assets.export_model(context, r) for r in assets.roots(context.scene)}
-        if args.all_states:
+        if args.all_models:
             if models.encode(definitions) != models.encode(catalog):
                 raise ValueError('Blender round trip changed the source library')
         else:
             for key, model in definitions.items():
                 models.write(folder / 'drafts' / (key + '.mcmodel'), {key: model})
-        bpy.ops.wm.save_as_mainfile(filepath=str(folder / ('blocks.blend' if args.all_states else 'examples.blend')))
+        texture_sets.publish_mesh_materials(context.scene, models.material_names(definitions))
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / ('blocks.blend' if args.all_models else 'examples.blend')))
         print('Saved', len(definitions), 'definitions to', folder)
     finally:
         addon.unregister()

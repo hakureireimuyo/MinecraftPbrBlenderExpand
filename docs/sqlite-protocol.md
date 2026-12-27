@@ -20,7 +20,7 @@
 
 ---
 
-另外，游戏运行 `minecraft roster` 时在游戏库中刷新 `model_roster(state_key TEXT PRIMARY KEY, block_id TEXT NOT NULL, mode TEXT NOT NULL)`。插件只读此表，按 `parts`、`cube`、`procedural` 判断发布能力。UV 网格按名字直接引用 `materials`，可以与六面绑定共用材质。部件、框与光源见 [MCMD 协议](models.md)。
+游戏运行 `minecraft roster` 时在游戏库中刷新 `model_roster(state_key TEXT PRIMARY KEY, block_id TEXT NOT NULL, mode TEXT NOT NULL)`。插件只读此表，以 `block_id` 合并同一方块的状态，拒绝冲突的模式。`block` 允许普通方块定义，`cube` 限定默认立方体，`procedural` 留给游戏专用渲染。UV 网格按名字直接引用 `materials`，可以与六面绑定共用材质。网格节点、框与光源见 [MCMD 协议](models.md)。
 
 ## 二、SQLite 表结构（DDL）
 
