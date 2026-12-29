@@ -14,6 +14,15 @@ from bpy.props import (
 from ..domain import channels, records
 
 
+class MCPBRPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__.rsplit('.', 1)[0]
+    minecraft: StringProperty(name="游戏校验程序", subtype="FILE_PATH",
+                              description="选择可信的 minecraft 可执行文件；仅手动检查或发布时运行")
+
+    def draw(self, context):
+        self.layout.prop(self, "minecraft")
+
+
 def _on_active_index_changed(self, context):
     from .. import core
 
@@ -240,7 +249,7 @@ SCENE_PROPS = (
 
 
 def register():
-    for cls in (MCPBRTextureSet, MCPBRBlock, MCPBRColorEntry, MCPBR_UL_sets, MCPBR_UL_blocks):
+    for cls in (MCPBRPreferences, MCPBRTextureSet, MCPBRBlock, MCPBRColorEntry, MCPBR_UL_sets, MCPBR_UL_blocks):
         bpy.utils.register_class(cls)
 
     bpy.types.Scene.mc_pbr_sets = CollectionProperty(type=MCPBRTextureSet)
@@ -309,7 +318,7 @@ def register():
     )
     bpy.types.Scene.mc_pbr_game_db = StringProperty(
         name="游戏资源库 (.sqlite)",
-        description="由游戏 minecraft roster 维护方块名单、由本插件发布已绑定材质二进制数据的运行时 SQLite 库",
+        description="由 minecraft roster 初始化的 v2 游戏包，发布标准 GLB、PNG 和面绑定",
         subtype="FILE_PATH",
         options={"PATH_SUPPORTS_BLEND_RELATIVE"},
         default=records.DEFAULT_GAME_DB,
@@ -326,5 +335,5 @@ def unregister():
     for attr in SCENE_PROPS:
         if hasattr(bpy.types.Scene, attr):
             delattr(bpy.types.Scene, attr)
-    for cls in (MCPBR_UL_blocks, MCPBR_UL_sets, MCPBRColorEntry, MCPBRBlock, MCPBRTextureSet):
+    for cls in (MCPBR_UL_blocks, MCPBR_UL_sets, MCPBRColorEntry, MCPBRBlock, MCPBRTextureSet, MCPBRPreferences):
         bpy.utils.unregister_class(cls)

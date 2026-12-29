@@ -1,21 +1,20 @@
 """Build a portable native Blender study scene or a full editable copy of the game library."""
 import argparse
-from itertools import product
-from math import cos, pi, sin
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from itertools import product
+from math import cos, pi, sin
+from pathlib import Path
 
 import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import mc_pbr_manager as addon
-from mc_pbr_manager.domain import blocks, models, texture_sets
+from mc_pbr_manager.domain import blocks, models, publication, texture_sets
 from mc_pbr_manager.storage.images import write_pixels
-from mc_pbr_manager.studio import assets
+from mc_pbr_manager.studio import assets, gltf
 
 
 def paint(scene, name, rgb, **values):
@@ -195,24 +194,57 @@ def build_scene(context, catalog):
 
 
 def prepare(game, source, folder):
+    import addon_utils
+
     folder.mkdir(parents=True, exist_ok=False)
     os.chdir(folder)
-    path = folder / 'assets/models/blocks.mcmodel'
+    path = folder / 'assets/models'
     path.parent.mkdir(parents=True)
-    shutil.copyfile(source, path)
+    path.mkdir()
+    for key in models.NAMED_SLOTS:
+        shutil.copyfile(source / f'{key}.glb', path / f'{key}.glb')
     subprocess.run([game, 'roster', '--output', folder / 'assets/pbr/materials.sqlite'], check=True)
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    addon.register()
+    if not addon_utils.enable('mc_pbr_manager', default_set=True):
+        raise RuntimeError('Cannot enable mc_pbr_manager')
+    bpy.context.preferences.addons['mc_pbr_manager'].preferences.minecraft = str(game)
     scene = bpy.context.scene
     scene.mc_pbr_library_db = '//library.sqlite'
     scene.mc_pbr_game_db = '//assets/pbr/materials.sqlite'
-    return models.read(path)
+    scene.mc_model_source = '//assets/models/'
+    return {entry.name: assets.load_model(scene, entry.name) for entry in scene.mc_model_states}
+
+
+def close():
+    import addon_utils
+
+    addon_utils.disable('mc_pbr_manager', default_set=True)
+
+
+def model_signature(model):
+    """Ignore primitive order, not winding, UV seams, pivots or light ownership."""
+    def rounded(values):
+        return tuple(round(value, 5) for value in values)
+
+    def face(triangle):
+        a, b, c = map(rounded, triangle.corners)
+        return triangle.material, min((a, b, c), (b, c, a), (c, a, b))
+
+    return {
+        'cells': model.cells,
+        'mesh': {n.name: (rounded(n.pivot), sorted(map(face, n.triangles))) for n in model.nodes},
+        'collision': sorted(b.bounds for b in model.collision),
+        'selection': sorted(b.bounds for b in model.selection or ()),
+        'lights': {light.name: (light.owner if model.nodes else '', light.shadows,
+                                rounded((*light.offset, *light.rgb, light.intensity, light.distance, light.radius)))
+                   for light in model.lights},
+    }
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game', type=Path, required=True, help='Path to the minecraft executable')
-    parser.add_argument('--models', type=Path, required=True, help='Game blocks.mcmodel')
+    parser.add_argument('--models', type=Path, required=True, help='Game crates/mc-content/models directory')
     parser.add_argument('--output', type=Path, required=True, help='New directory, separate from the game')
     parser.add_argument('--all-models', action='store_true', help='Import the entire game catalog instead of examples')
     args = parser.parse_args(argv)
@@ -229,17 +261,20 @@ def main(argv):
         else:
             build_scene(context, catalog)
         definitions = {r.mc_model.key: assets.export_model(context, r) for r in assets.roots(context.scene)}
-        if args.all_models:
-            if models.encode(definitions) != models.encode(catalog):
-                raise ValueError('Blender round trip changed the source library')
-        else:
+        if not args.all_models:
             for key, model in definitions.items():
-                models.write(folder / 'drafts' / (key + '.mcmodel'), {key: model})
-        texture_sets.publish_mesh_materials(context.scene, models.material_names(definitions))
+                gltf.export(context, key, model, draft=folder / 'drafts' / (key + '.glb'))
+        published = {key: model for key, model in definitions.items() if key in catalog}
+        print(publication.publish_models(context, published))
+        for key, model in published.items():
+            reloaded = assets.load_model(context.scene, key)
+            expected, actual = model_signature(model), model_signature(reloaded)
+            if changed := [field for field in expected if expected[field] != actual[field]]:
+                raise ValueError(f'{key}: GLB round trip changed {changed}')
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / ('blocks.blend' if args.all_models else 'examples.blend')))
         print('Saved', len(definitions), 'definitions to', folder)
     finally:
-        addon.unregister()
+        close()
 
 
 if __name__ == '__main__':

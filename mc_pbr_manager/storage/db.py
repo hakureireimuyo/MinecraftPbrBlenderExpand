@@ -1,17 +1,10 @@
-"""Unified SQLite storage engine and raw 9-channel binary codec.
-
-Both the authoring asset library (`library.sqlite`) and the published game
-resource database (`materials.sqlite`) share the exact same SQLite schema and
-top-down `u8` channel encoding (with constant folding + lossless zlib blobs).
-No PNG transcoding, color-space mangling, or JSON manifests are used anywhere.
-"""
+"""Private authoring database: editable channels, local face drafts and palette history."""
 from __future__ import annotations
 
 import os
-from contextlib import closing
-from pathlib import Path
 import sqlite3
 import zlib
+from pathlib import Path
 
 try:
     import numpy as np
@@ -117,7 +110,7 @@ def _ensure_roster_translucent_column(conn: sqlite3.Connection) -> None:
         )
 
 
-def open_writable(path: str, kind: str = "library") -> sqlite3.Connection:
+def open_writable(path: str) -> sqlite3.Connection:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -129,6 +122,8 @@ def open_writable(path: str, kind: str = "library") -> sqlite3.Connection:
         ).fetchone()[0]
         if has_meta:
             verify_version(conn, path)
+        elif conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table'").fetchone():
+            raise ValueError(f"{path}: 非空数据库不是制作母库，请选择独立的 library.sqlite")
         conn.executescript(DDL)
         _ensure_roster_translucent_column(conn)
         if not has_meta:
@@ -138,7 +133,7 @@ def open_writable(path: str, kind: str = "library") -> sqlite3.Connection:
             )
         conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('kind', ?)",
-            (kind,),
+            ("library",),
         )
         verify_version(conn, path)
         return conn
@@ -159,6 +154,8 @@ def open_readonly(path: str) -> sqlite3.Connection:
 
 
 def verify_version(conn: sqlite3.Connection, path: str) -> None:
+    if conn.execute("SELECT value FROM meta WHERE key='kind'").fetchone() != ("library",):
+        raise ValueError(f"{path}: 不是制作母库，请勿将游戏包用作 library.sqlite")
     row = conn.execute(
         "SELECT value FROM meta WHERE key = 'format_version'"
     ).fetchone()
@@ -339,7 +336,7 @@ def save_used_colors(lib_path: str, colors: list[str]) -> None:
     cleaned = _normalize_hex_tokens(" ".join(colors))
     if not cleaned and not os.path.isfile(lib_path):
         return
-    conn = open_writable(lib_path, kind="library")
+    conn = open_writable(lib_path)
     try:
         with conn:
             conn.execute(
@@ -386,7 +383,7 @@ def upsert_library_materials(lib_path: str, records: list[dict]) -> None:
     """Incrementally persist modified material records without rewriting unchanged materials."""
     if not records:
         return
-    conn = open_writable(lib_path, kind="library")
+    conn = open_writable(lib_path)
     try:
         with conn:
             _upsert_material_rows(conn, records)
@@ -399,7 +396,7 @@ def save_library_materials(
     records: list[dict],
     used_colors: list[str] | None = None,
 ) -> None:
-    conn = open_writable(lib_path, kind="library")
+    conn = open_writable(lib_path)
     try:
         with conn:
             _upsert_material_rows(conn, records)
@@ -417,7 +414,7 @@ def save_library_materials(
 def rename_library_material(lib_path: str, old_name: str, new_name: str) -> None:
     if not os.path.isfile(lib_path) or old_name == new_name:
         return
-    conn = open_writable(lib_path, kind="library")
+    conn = open_writable(lib_path)
     try:
         with conn:
             row = conn.execute(
@@ -450,7 +447,7 @@ def rename_library_material(lib_path: str, old_name: str, new_name: str) -> None
 def delete_library_material(lib_path: str, name: str) -> None:
     if not os.path.isfile(lib_path):
         return
-    conn = open_writable(lib_path, kind="library")
+    conn = open_writable(lib_path)
     try:
         with conn:
             conn.execute("DELETE FROM materials WHERE name = ?", (name,))
@@ -466,7 +463,7 @@ def delete_library_material(lib_path: str, name: str) -> None:
         conn.close()
 
 
-def _read_roster_rows(conn: sqlite3.Connection) -> list[dict]:
+def read_roster_rows(conn: sqlite3.Connection) -> list[dict]:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(block_roster)")}
     has_trans = "translucent" in cols
     faces_by_block: dict[str, dict[str, str]] = {}
@@ -500,7 +497,7 @@ def save_draft_bindings(lib_path: str, blocks: list[dict]) -> None:
     """Persist working block-to-material assignments inside library.sqlite without touching game DB."""
     if not blocks and not os.path.isfile(lib_path):
         return
-    conn = open_writable(lib_path, kind="library")
+    conn = open_writable(lib_path)
     try:
         with conn:
             for idx, b in enumerate(blocks):
@@ -519,178 +516,3 @@ def save_draft_bindings(lib_path: str, blocks: list[dict]) -> None:
                         )
     finally:
         conn.close()
-
-
-def load_merged_roster(game_path: str, lib_path: str, *, prefer_game: bool = False) -> tuple[bool, str, list[dict]]:
-    """Read official block IDs from game DB (`materials.sqlite`), overlaying local drafts from `library.sqlite`."""
-    if not os.path.isfile(game_path):
-        return False, f"未找到游戏资源库: {game_path}（请先运行 minecraft roster）", []
-    try:
-        game_conn = open_readonly(game_path)
-        try:
-            game_blocks = _read_roster_rows(game_conn)
-        finally:
-            game_conn.close()
-    except Exception as exc:
-        return False, f"读取游戏资源库失败: {exc}", []
-
-    draft_by_id: dict[str, dict] = {}
-    if not prefer_game and os.path.isfile(lib_path):
-        try:
-            lib_conn = open_readonly(lib_path)
-            try:
-                draft_by_id = {b["id"]: b for b in _read_roster_rows(lib_conn)}
-            finally:
-                lib_conn.close()
-        except Exception:
-            draft_by_id = {}
-
-    merged = []
-    for gb in game_blocks:
-        bid = gb["id"]
-        if bid in draft_by_id:
-            d = draft_by_id[bid]
-            merged.append(
-                {
-                    "id": bid,
-                    "sort_order": gb["sort_order"],
-                    "mode": d["mode"],
-                    "all": d["all"],
-                    "translucent": gb["translucent"],
-                    "faces": dict(d["faces"]),
-                }
-            )
-        else:
-            merged.append(gb)
-    return True, "", merged
-
-
-def _record_uses_opacity(rec: dict) -> bool:
-    if int(rec.get("enabled_mask", 0)) & AUTHORING_BITS["opacity"]:
-        return True
-    op_row = rec.get("channels", {}).get("opacity")
-    return bool(op_row and op_row[0] != "default")
-
-
-def publish_mesh_materials(lib_path, game_path, names):
-    if not names:
-        return
-    records = {r["name"]: r for r in load_library_materials(lib_path)}
-    if names - records.keys():
-        raise ValueError(f"未找到网格材质 {sorted(names - records.keys())}")
-    if not os.path.isfile(game_path):
-        raise ValueError("游戏库不存在，请先运行 minecraft roster")
-    conn = open_writable(game_path, kind="pack")
-    try:
-        with conn:
-            _upsert_material_rows(conn, [records[name] for name in sorted(names)])
-    finally:
-        conn.close()
-
-
-def publish_to_game_db(lib_path: str, game_path: str, blocks: list[dict], *,
-                       mesh_materials=(), from_drafts=False) -> tuple[bool, str]:
-    """Atomically publish roster face bindings and referenced material binary blobs to `materials.sqlite`."""
-    if not os.path.isfile(lib_path):
-        return False, f"资产库尚不存在: {lib_path}"
-    if not os.path.isfile(game_path):
-        return False, f"未找到游戏资源库: {game_path}（请先在游戏项目运行 minecraft roster）"
-
-    lib_materials = {m["name"]: m for m in load_library_materials(lib_path)}
-    available = {m["name"]: m for m in load_library_materials(game_path)}
-    available.update(lib_materials)
-    by_id = {b["id"]: b for b in blocks}
-    if from_drafts:
-        with closing(open_readonly(lib_path)) as source:
-            draft_ids = {row[0] for row in source.execute("SELECT block_id FROM block_roster")}
-    used_materials = set(mesh_materials)
-    if missing := used_materials - lib_materials.keys():
-        return False, f"找不到网格材质 {sorted(missing)}"
-
-    game_conn = open_writable(game_path, kind="pack")
-    missing_refs = []
-    rejected_opaque = []
-    bound_blocks = 0
-
-    try:
-        with game_conn:
-            game_roster = game_conn.execute(
-                "SELECT block_id, translucent FROM block_roster ORDER BY sort_order, block_id"
-            ).fetchall()
-            if not game_roster:
-                return False, "游戏资源库中还没有方块名单，请先运行 minecraft roster"
-
-            for bid, is_trans in game_roster:
-                allow_trans = bool(is_trans)
-                b = by_id.get(bid)
-                if b is None:
-                    continue
-                mode = b["mode"] if b["mode"] in ("all", "faces") else "all"
-                all_mat = (b["all"] or "").strip()
-                requested = {all_mat} if mode == "all" else {v.strip() for v in b["faces"].values()}
-                if from_drafts and bid not in draft_ids:
-                    # A paint-only edit does not rewrite the game's binding or create a draft.
-                    used_materials.update(name for name in requested & lib_materials.keys()
-                                          if allow_trans or not _record_uses_opacity(lib_materials[name]))
-                    continue
-                missing = requested - available.keys() - {""}
-                if missing:
-                    missing_refs.append(bid)
-                    continue
-                if mode == "all":
-                    if all_mat and not allow_trans and _record_uses_opacity(available[all_mat]):
-                        rejected_opaque.append(f"{bid}.all -> {all_mat}")
-                        all_mat = ""
-                    game_conn.execute(
-                        "UPDATE block_roster SET mode = 'all', all_material = ? WHERE block_id = ?",
-                        (all_mat, bid),
-                    )
-                    game_conn.execute("DELETE FROM block_faces WHERE block_id = ?", (bid,))
-                    if all_mat:
-                        bound_blocks += 1
-                        used_materials.add(all_mat)
-                else:
-                    if all_mat and (
-                        all_mat not in available
-                        or (not allow_trans and _record_uses_opacity(available[all_mat]))
-                    ):
-                        all_mat = ""
-                    valid_faces: dict[str, str] = {}
-                    any_face = False
-                    for face in channels.FACE_SLOTS:
-                        fmat = (b["faces"].get(face) or "").strip()
-                        if fmat and not allow_trans and _record_uses_opacity(available[fmat]):
-                            rejected_opaque.append(f"{bid}.{face} -> {fmat}")
-                            fmat = ""
-                        valid_faces[face] = fmat
-                        if fmat:
-                            any_face = True
-                            used_materials.add(fmat)
-                    game_conn.execute(
-                        "UPDATE block_roster SET mode = 'faces', all_material = ? WHERE block_id = ?",
-                        (all_mat, bid),
-                    )
-                    game_conn.execute("DELETE FROM block_faces WHERE block_id = ?", (bid,))
-                    if any_face:
-                        bound_blocks += 1
-                        for face, fmat in valid_faces.items():
-                            # Explicit '' row marks cleared faces on partially bound multi-face blocks.
-                            game_conn.execute(
-                                "INSERT INTO block_faces (block_id, face, material) VALUES (?, ?, ?)",
-                                (bid, face, fmat),
-                            )
-
-            # A different scene or library may still own any unsubmitted row.
-            used_materials.intersection_update(lib_materials)
-            _upsert_material_rows(game_conn, [lib_materials[name] for name in sorted(used_materials)])
-    finally:
-        game_conn.close()
-
-    if not from_drafts:
-        save_draft_bindings(lib_path, [b for b in blocks if b["id"] not in missing_refs])
-    msg = f"已发布到游戏资源库: {bound_blocks} 个方块、{len(used_materials)} 套材质"
-    if missing_refs:
-        msg += f"（跳过 {len(missing_refs)} 个缺失材质的方块，保留游戏库原配对）"
-    if rejected_opaque:
-        msg += f"（拦截 {len(rejected_opaque)} 处不透明方块对半透明材质的绑定）"
-    return True, msg

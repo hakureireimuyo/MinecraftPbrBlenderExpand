@@ -9,10 +9,10 @@
 首次建立工程或游戏侧新增方块后，在游戏项目根目录运行：
 
 ```bash
-cargo run -- roster
+cargo run --locked -- roster --output work/materials.sqlite
 ```
 
-该命令会在 `assets/pbr/materials.sqlite` 中创建或增量更新 `block_roster` 表（包含材质槽 ID 与 `translucent` 半透明渲染管线标记），同时完好保留库中已有的材质与面配对数据。
+该命令创建 v2 包或更新其中的 `block_roster` 和 `model_roster`，保留已有原件与面配对。不要选旧版游戏库或制作母库。将插件偏好设置中的「游戏校验程序」指向本机可信的 `minecraft` 绝对路径，如本次构建的 `target/debug/minecraft`。
 
 ---
 
@@ -26,7 +26,7 @@ cargo run -- roster
 
 点击工作台右上角齿轮图标可展开 **数据库路径配置**：
 - **资产库（`library.sqlite`）**：默认 `//library.sqlite`（保存在当前 `.blend` 同级目录）。
-- **游戏库（`materials.sqlite`）**：默认 `//../pbr/materials.sqlite`，点击右侧刷新按钮即可同步最新游戏方块名单。
+- **游戏库（`materials.sqlite`）**：默认 `//../pbr/materials.sqlite`，本例改选新建的 `work/materials.sqlite`。点击右侧刷新按钮同步名单；已有本地配对草稿优先显示。
 
 ---
 
@@ -50,4 +50,6 @@ cargo run -- roster
 ## 四、保存草稿与发布到游戏
 
 - **保存草稿**：点击工作台顶部 **保存**（或直接 `Ctrl + S` 保存 `.blend` 文件，保存钩子会自动触发），有修改的通道、色板历史与未发布方块配对将增量写入 `library.sqlite`。
-- 点击工作台顶部 **发布到游戏**，插件先刷盘 `library.sqlite`，随后在单个 SQLite 事务中把当前方块配对和**面绑定或 UV 网格引用的材质二进制通道**同步至 `materials.sqlite`。修改几何、节点原点、交互框或灯后，还要在 3D 视图中[发布模型](models.md)。重启游戏后生效。
+- 点击工作台顶部 **发布到游戏**（与 3D 视图「发布材质」相同），插件先保存母库，再提交本地配对及面绑定、已注册场景网格实际引用的套装。每套写[六张 PNG](sqlite-protocol.md)，未绑定草稿不随包发送。要替换共享贴图，保持同名；只想换一个模型的外观，先分配独立名称。
+- 修改几何、节点原点、框或灯后，还需在 3D 视图[发布模型](models.md)。模型和对应 UV 贴图一起提交，不改变其他六面配对。若提示缺少母库、越界、引用失效或交互不符，请修复后再发布。游戏包回滚不撤销已经保存的画布。
+- 运行 `minecraft pack check --combine work/materials.sqlite`，再用 `MC_RESOURCE_PACK=work/materials.sqlite minecraft play --map door-study` 验证。多包联调需按实际加载顺序传入 `pack check --combine`，插件只检查当前目标包。

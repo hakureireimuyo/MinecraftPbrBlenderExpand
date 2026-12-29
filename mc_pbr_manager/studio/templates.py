@@ -1,6 +1,4 @@
 """Editable Blender templates. No template-specific geometry is required by the renderer."""
-from math import asin, atan2, cos, hypot, sin
-
 import bpy
 
 from ..domain import models
@@ -41,9 +39,5 @@ def torch(context, key):
         box.mc_model.order = i
     flame = models.Light('flame', 'body', (0., 4.5 / 16, 0.), (1., .52, .18), .93, .1, 14., True)
     assets.add_light(root, obj, root.matrix_world @ assets.to_blender((.5, 12.5 / 16, .5)), light=flame)
-    # With the head 5/16 from the wall, the closest lower edge must touch its plane.
-    angle = asin(5 / hypot(12.5, 1)) - atan2(1, 12.5)
-    root.mc_model.tilt = angle
-    root.mc_model.shift = (0., 4.5 * (1 - cos(angle)), -3 - 4.5 * sin(angle))
     context.view_layer.update()
     return root

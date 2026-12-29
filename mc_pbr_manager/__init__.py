@@ -1,11 +1,6 @@
 """MC PBR Model and Texture Manager.
 
-Pure in-memory painting backed by two isomorphic SQLite databases:
-- `library.sqlite` (`mc_pbr_library_db`): owns all work-in-progress, unassigned,
-  and finished material binary channel blobs plus color swatch history.
-- `materials.sqlite` (`mc_pbr_game_db`): owns the official game block roster
-  (`minecraft roster`) and receives atomically published face bindings + raw
-  binary material channels for direct runtime loading without PNG transcoding.
+Private paint drafts live in library.sqlite. Game packs receive GLB and PNG originals.
 """
 from __future__ import annotations
 
@@ -14,7 +9,7 @@ import traceback
 bl_info = {
     "name": "MC PBR Model and Texture Manager",
     "author": "siwei",
-    "version": (5, 1, 0),
+    "version": (6, 0, 0),
     "blender": (5, 1, 0),
     "location": "3D View > Sidebar > MC PBR 或 Window > MC PBR 工作台",
     "description": "Blender-native block models, instances, editable shapes, bound lights and nine-channel PBR painting",
@@ -25,6 +20,12 @@ try:
     import bpy  # type: ignore[import-not-found]
 except ModuleNotFoundError:  # pragma: no cover - allows importing pure-Python subpackages in CLI/tests
     bpy = None
+
+
+def glTF2ExportUserExtension():
+    """Blender glTF add-on entry point. No effect on ordinary File > Export."""
+    from .studio.gltf import ExportExtension
+    return ExportExtension()
 
 
 def _active_scene():

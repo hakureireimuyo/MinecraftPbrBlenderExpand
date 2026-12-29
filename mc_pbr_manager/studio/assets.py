@@ -19,12 +19,6 @@ COLORS = {"COLLISION": (1, .32, .07, 1), "SELECTION": (.05, .68, 1, 1),
 FACES = [(0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (4, 7, 3, 0), (4, 5, 6, 7), (3, 2, 1, 0)]
 
 
-def model_path(scene):
-    if scene.mc_model_path.strip():
-        return Path(records.resolve_path(scene.mc_model_path, ()))
-    return Path(records.game_db_abs(scene)).parent.parent / "models" / "blocks.mcmodel"
-
-
 def to_game(co):
     return tuple(.5 + v / UNIT for v in (co.x, co.z, -co.y))
 
@@ -251,10 +245,10 @@ def placement_matrix(root, direction=0):
     # Re-anchor the rotated footprint at its minimum game XYZ corner.
     sx, _, sz = root.mc_model.cells
     dx, dz = [(0, 0), (sz - 1, 0), (sx - 1, sz - 1), (0, sx - 1)][direction]
-    x, y, z = root.mc_model.shift
+    (x, y, z), tilt = models.placement(root.mc_model.key)
     offset = Vector((x, -z, y)) * (UNIT / 16)
     return (Matrix.Translation(Vector((dx, -dz, 0)) * UNIT) @ rotation @ Matrix.Translation(offset)
-            @ Matrix.Rotation(root.mc_model.tilt, 4, 'X'))
+            @ Matrix.Rotation(tilt, 4, 'X'))
 
 
 def instantiate(context, root, *, instance=None, placement=None):
@@ -282,8 +276,6 @@ def import_model(context, key, model, location=None):
     models.validate(key, model)
     mesh_uv.ensure_materials(context.scene, model)
     root = create_root(context, key, model.cells, location=location, kind=model.kind)
-    root.mc_model.shift = model.shift
-    root.mc_model.tilt = model.tilt
     root.mc_model.follow_collision = model.selection is None
     scene = context.scene
     owners = {'': root}
@@ -292,7 +284,9 @@ def import_model(context, key, model, location=None):
         owners['body'] = add_cuboid(scene, root, 'body', models.FULL)
         origins['body'] = models.CENTER
     for index, node in enumerate(model.nodes):
-        mesh, pivot = mesh_uv.build(scene, node, to_blender)
+        mesh = bpy.data.meshes.new(node.name)
+        pivot = mesh_uv.build(mesh, node, to_blender,
+                              lambda name: materials.ensure_set_material(records.set_by_name(scene, name)))
         obj = _new(root.mc_model.source, node.name, mesh)
         _bind(obj, root, 'PART')
         obj.location = pivot
@@ -315,6 +309,28 @@ def import_model(context, key, model, location=None):
     return root
 
 
+def load_model(scene, key):
+    from ..storage import pack
+    from .gltf_import import read
+
+    models.validate_key(key)
+    path = records.game_db_abs(scene)
+    mode = pack.model_roster(path).get(key)
+    if not mode:
+        raise ValueError(f'{key} 未登记或采用专用渲染，请刷新名单')
+    source = pack.read_model(path, key)
+    if source is None:
+        if key not in models.NAMED_SLOTS:
+            return models.Model(collision=(models.Box(models.FULL),))
+        folder = scene.mc_model_source.strip()
+        source = Path(records.resolve_path(folder, ())) / (key + '.glb')
+        if not folder or not source.is_file():
+            raise ValueError(f'游戏包没有 {key}.glb，请将内置 GLB 目录指向 crates/mc-content/models')
+    model = read(key, source)
+    models.validate_game_model(key, model, mode)
+    return model
+
+
 def from_template(context, key, template):
     if template in ('EMPTY', 'ENTITY'):
         return create_root(context, key, kind='ENTITY' if template == 'ENTITY' else 'MESH')
@@ -322,15 +338,11 @@ def from_template(context, key, template):
         from .templates import torch
         return torch(context, key)
     if template == 'IMPORT':
-        library = models.read(model_path(context.scene))
-        if key not in library:
-            raise ValueError(f'模型库中没有 {key}，请选择合法方块 ID')
-        return import_model(context, key, library[key])
+        return import_model(context, key, load_model(context.scene, key))
     if template == 'CUBE':
         return import_model(context, key, models.Model(collision=(models.Box(models.FULL),)))
     item = mesh_uv.template_material(context.scene, 'stone_slab')
     root = create_root(context, key)
-    root.mc_model.shift = (0., 8., 0.)
     body = add_cuboid(context.scene, root, 'body', (0, 0, 0, 16, 8, 16), item.material)
     add_box(context, root, body, 'COLLISION')
     return root
@@ -543,6 +555,6 @@ def export_model(context, root):
                                        data.shadow_soft_size / UNIT, data.cutoff_distance / UNIT, data.use_shadow))
     selection = None if root.mc_model.follow_collision else tuple(boxes['SELECTION'])
     model = models.Model(tuple(nodes), tuple(boxes['COLLISION']), selection, tuple(lights),
-                         tuple(root.mc_model.cells), tuple(root.mc_model.shift), root.mc_model.tilt)
+                         tuple(root.mc_model.cells))
     models.validate(root.mc_model.key, model)
     return model

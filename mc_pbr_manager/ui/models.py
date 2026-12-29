@@ -3,12 +3,19 @@ import sqlite3
 from pathlib import Path
 
 import bpy
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty,
-                       IntProperty, IntVectorProperty,
-                       PointerProperty, StringProperty)
+from bpy.props import (
+    BoolProperty,
+    CollectionProperty,
+    EnumProperty,
+    IntProperty,
+    IntVectorProperty,
+    PointerProperty,
+    StringProperty,
+)
 
-from ..domain import models, records
-from ..studio import assets, mesh_uv, preview
+from ..domain import models, publication, records
+from ..storage import pack
+from ..studio import assets, gltf, mesh_uv, preview
 from . import panels
 
 BOXES = (('COLLISION', '碰撞', '阻挡移动'), ('SELECTION', '选取', '准星射线'),
@@ -51,10 +58,6 @@ class MCModelObject(bpy.types.PropertyGroup):
         ('MESH', '网格 + UV', '使用活动 UV 和 Blender 材质槽，节点原点用于程序旋转'),
         ('ENTITY', '生物实体', '骨架及动作保存在 .blend 中'),
     ), default='MESH')
-    shift: FloatVectorProperty(name='偏移 XYZ', size=3, min=-16., max=16.,
-                               description='旋转后的平移，游戏坐标，每单位为 1/16 格')
-    tilt: FloatProperty(name='倾角', subtype='ANGLE', min=-1.5707964, max=1.5707964,
-                        description='绕格心的游戏 X 轴旋转，北墙为基准')
     light_id: StringProperty(name='光源 ID')
     cells: IntVectorProperty(name='占格 XYZ', size=3, min=1, max=15, default=(1, 1, 1), update=_guide,
                              description='游戏坐标，Y 为高度。与碰撞、选取框相互独立')
@@ -76,13 +79,12 @@ class MCModelState(bpy.types.PropertyGroup):
 def load_states(scene):
     scene.mc_model_states.clear()
     try:
-        states = models.roster(records.game_db_abs(scene))
+        states = pack.model_roster(records.game_db_abs(scene))
     except (ValueError, sqlite3.Error):
         return
     for key, mode in states.items():
-        if mode != 'procedural':
-            entry = scene.mc_model_states.add()
-            entry.name, entry.mode = key, mode
+        entry = scene.mc_model_states.add()
+        entry.name, entry.mode = key, mode
 
 
 def _owner(scene, root):
@@ -108,15 +110,16 @@ def _action(context, action):
         assets.from_template(context, key, action)
         return '已在 3D 游标处添加模型定义'
     if action == 'READ_DRAFT':
-        library = models.read(_draft_path(scene))
-        if len(library) != 1:
-            raise ValueError('请指定单个模型草稿')
-        assets.import_model(context, *next(iter(library.items())))
-        return '已读入草稿'
+        from ..studio.gltf_import import read
+        path = _draft_path(scene, key)
+        assets.import_model(context, key, read(key, path, draft=True))
+        return f'已读入 {path.name} 草稿'
     if action == 'SYNC':
         from ..domain import blocks
         ok, message = blocks.load_roster(scene)
-        if not ok or not scene.mc_model_states:
+        if not ok:
+            raise ValueError(message)
+        if not scene.mc_model_states:
             raise ValueError('请先运行新版 minecraft roster，并指定游戏库')
         return f'已同步 {len(scene.mc_model_states)} 个可编辑方块'
     if not root or root.name not in scene.objects or root.mc_model.role != 'ROOT':
@@ -164,33 +167,30 @@ def _action(context, action):
             model = changes[root.mc_model.key]
             registered = scene.mc_model_states.get(root.mc_model.key)
             if registered:
-                models.validate_game_model(root.mc_model.key, model, registered.mode)
+                publication.check_model(context, root.mc_model.key, model, registered.mode)
             selection = '沿用碰撞' if model.selection is None else str(len(model.selection))
             triangles = sum(len(part.triangles) for part in model.nodes)
             return (f'占格 {model.cells}，{model.kind} · 节点 {len(model.nodes)}，UV 三角形 {triangles}，'
                     f'碰撞 {len(model.collision)}，选取 {selection}，灯 {len(model.lights)}')
         if action == 'DRAFT':
-            models.write(_draft_path(scene), changes)
-            return '已导出独立模型草稿'
-        states = models.roster(records.game_db_abs(scene))
+            key = root.mc_model.key
+            path = _draft_path(scene, key)
+            gltf.export(context, key, changes[key], draft=path)
+            return f'已导出 {path.name}，材质画布保留在母库'
         if action == 'PUBLISH' and sum(o.mc_model.key in changes for o in assets.roots(scene)) > 1:
             raise ValueError('同一模型存在多个定义，请修正 ID 或改用实例')
-        from ..domain import texture_sets
-
-        def publish_uv():
-            texture_sets.publish_mesh_materials(scene, models.material_names(changes))
-        count = models.publish(assets.model_path(scene), changes, states, publish_materials=publish_uv)
-        return f'已发布 {count} 个模型定义，重启游戏后生效'
+        return publication.publish_models(context, changes)
     else:
         raise ValueError('未知的模型操作')
     return '已更新模型'
 
 
-def _draft_path(scene):
-    path = Path(records.resolve_path(scene.mc_model_draft, ('draft.mcmodel',)))
-    if path.suffix != '.mcmodel' or path.resolve() == assets.model_path(scene).resolve():
-        raise ValueError('草稿须另存为独立的 .mcmodel 文件')
-    return path
+def _draft_path(scene, key):
+    models.validate_key(key)
+    folder = Path(records.resolve_path(scene.mc_model_drafts, ('drafts',)))
+    if scene.mc_model_source and folder.resolve() == Path(records.resolve_path(scene.mc_model_source, ())).resolve():
+        raise ValueError('草稿目录须与内置 GLB 源目录分开')
+    return folder / f'{key}.glb'
 
 
 class MCPBR_OT_assign_uv(bpy.types.Operator):
@@ -243,8 +243,8 @@ class MCPBR_PT_assets(MCModelPanel, bpy.types.Panel):
 
     def draw(self, context):
         layout, scene = self.layout, context.scene
-        layout.prop(scene, 'mc_pbr_game_db', text='游戏库')
-        layout.prop(scene, 'mc_model_path', text='模型库', placeholder='游戏库同级的 ../models/blocks.mcmodel')
+        layout.prop(scene, 'mc_pbr_game_db', text='v2 游戏包')
+        layout.prop(scene, 'mc_model_source', text='内置 GLB 目录', placeholder='crates/mc-content/models')
         row = layout.row(align=True)
         row.prop_search(scene, 'mc_model_key', scene, 'mc_model_states', text='方块')
         _button(row, 'SYNC', '', 'FILE_REFRESH')
@@ -275,8 +275,7 @@ class MCPBR_PT_assets(MCModelPanel, bpy.types.Panel):
                 panel.prop(root.mc_model, 'preview_open')
                 panel.label(text='铰链轴取自 panel 物体原点')
             if root.mc_model.key in ('torch', 'stone_slab'):
-                panel.prop(root.mc_model, 'shift', text='偏移 (1/16)')
-                panel.prop(root.mc_model, 'tilt')
+                panel.label(text='第二姿态由游戏注册规则决定')
             row = panel.row(align=True)
             if root.mc_model.key != 'stone_slab':
                 for direction, label in zip(('NORTH', 'EAST', 'SOUTH', 'WEST'), '北东南西'):
@@ -353,7 +352,7 @@ class MCPBR_PT_publish(MCModelPanel, bpy.types.Panel):
         row = layout.row(align=True)
         _button(row, 'PUBLISH', '发布当前定义')
         _button(row, 'PUBLISH_ALL', '发布场景定义')
-        layout.prop(context.scene, 'mc_model_draft', text='单模型草稿')
+        layout.prop(context.scene, 'mc_model_drafts', text='GLB 草稿目录')
         row = layout.row(align=True)
         _button(row, 'DRAFT', '导出草稿')
         _button(row, 'READ_DRAFT', '导入草稿')
@@ -427,9 +426,9 @@ def register():
     scene.mc_model_root = PointerProperty(type=bpy.types.Object, poll=_is_root, update=_change_root)
     scene.mc_model_target = PointerProperty(type=bpy.types.Object, poll=_is_owner)
     scene.mc_model_bone = StringProperty()
-    scene.mc_model_path = StringProperty(subtype='FILE_PATH', options={'PATH_SUPPORTS_BLEND_RELATIVE'})
-    scene.mc_model_draft = StringProperty(subtype='FILE_PATH', default='//draft.mcmodel',
-                                          options={'PATH_SUPPORTS_BLEND_RELATIVE'})
+    scene.mc_model_source = StringProperty(subtype='DIR_PATH', options={'PATH_SUPPORTS_BLEND_RELATIVE'})
+    scene.mc_model_drafts = StringProperty(subtype='DIR_PATH', default='//drafts/',
+                                           options={'PATH_SUPPORTS_BLEND_RELATIVE'})
     scene.mc_model_key = StringProperty(default='stone')
     scene.mc_model_states = CollectionProperty(type=MCModelState)
     scene.mc_model_box = EnumProperty(items=BOXES)
@@ -438,7 +437,7 @@ def register():
 def unregister():
     global _last_active
     _last_active = None
-    for name in ('root', 'target', 'bone', 'path', 'draft', 'key', 'states', 'box'):
+    for name in ('root', 'target', 'bone', 'source', 'drafts', 'key', 'states', 'box'):
         delattr(bpy.types.Scene, 'mc_model_' + name)
     del bpy.types.Object.mc_model
     for cls in reversed(CLASSES):

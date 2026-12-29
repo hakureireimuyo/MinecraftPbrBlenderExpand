@@ -28,7 +28,6 @@ from .records import (
     active_set,
     can_enable_opacity_on_set,
     channel_enabled,
-    game_db_abs,
     library_db_abs,
     safe_filename,
     same_struct,
@@ -52,12 +51,6 @@ def _signature(record):
 
 def _baseline(scene):
     return _BASELINES.setdefault((scene.session_uid, library_db_abs(scene)), {})
-
-
-def publish_mesh_materials(scene, names):
-    if names:
-        save_library(scene)
-        db.publish_mesh_materials(library_db_abs(scene), game_db_abs(scene), names)
 
 
 def is_suppressing_callbacks() -> bool:

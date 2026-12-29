@@ -16,6 +16,15 @@ DEFAULT_LIBRARY_DB = "//library.sqlite"
 DEFAULT_GAME_DB = "//../pbr/materials.sqlite"
 
 
+def game_executable():
+    # A shared .blend must never be able to select the executable we launch.
+    addon = bpy.context.preferences.addons.get(__package__.rsplit('.', 1)[0])
+    path = addon.preferences.minecraft if addon and addon.preferences else ''
+    if not os.path.isabs(path) or not os.path.isfile(path):
+        raise ValueError("请在 MC PBR 插件偏好设置中指定可信的 minecraft 可执行文件绝对路径")
+    return path
+
+
 def safe_filename(name: str) -> str:
     base = re.sub(r"[^\w\-]+", "_", (name or "").strip(), flags=re.UNICODE)
     base = base.strip(" .")

@@ -181,9 +181,8 @@ class MCPBR_OT_publish_game_db(bpy.types.Operator):
     def execute(self, context):
         try:
             ok, msg = core.publish_game_db(context.scene)
-        except Exception:
-            traceback.print_exc()
-            self.report({"ERROR"}, "发布到游戏资源库失败，查看系统控制台")
+        except Exception as exc:
+            self.report({"ERROR"}, f"未发布: {exc}")
             return {"CANCELLED"}
         self.report({"INFO" if ok else "WARNING"}, msg)
         return {"FINISHED" if ok else "CANCELLED"}

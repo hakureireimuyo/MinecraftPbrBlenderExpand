@@ -1,7 +1,6 @@
 """Blender loop UVs and material slots for mesh models."""
 from __future__ import annotations
 
-import bpy
 import bmesh
 
 from ..domain import models, records
@@ -55,6 +54,7 @@ STARTERS = {
 def starter_material(scene, name):
     """Seed editable channels only when neither the studio nor game has this material."""
     import numpy as np
+
     from ..domain import texture_sets
     from ..storage.images import write_pixels
     item = texture_sets.create_set(scene, name, 16)
@@ -86,26 +86,31 @@ def _ensure_named(scene, names):
     missing = names - {item.name for item in scene.mc_pbr_sets}
     if not missing:
         return
-    from ..domain import texture_sets
     from pathlib import Path
+
+    from ..domain import texture_sets
     path = records.library_db_abs(scene)
     game = records.game_db_abs(scene)
     texture_sets.save_library(scene)
     existing = {m['name'] for m in db.load_library_materials(path)}
-    source = {m['name']: m for m in db.load_library_materials(game)} if Path(game).is_file() else {}
-    unknown = missing - source.keys() - existing - STARTERS.keys()
+    needed = missing - existing
+    if needed and Path(game).is_file():
+        from ..storage import pack
+        with pack.open_pack(game) as conn:
+            published = {name for name in needed if conn.execute(
+                'SELECT 1 FROM sqlar WHERE name=?', (f'textures/{name}/basecolor.png',)).fetchone()}
+        if published:
+            raise ValueError(f'游戏包已有材质 {sorted(published)}，请加载匹配的母库，避免用起始色覆盖已发布贴图')
+    unknown = needed - STARTERS.keys()
     if unknown:
         raise ValueError(f'缺少网格 PBR 材质 {sorted(unknown)}，请加载对应的资产库')
-    imported = (missing - existing) & source.keys()
-    if imported:
-        db.upsert_library_materials(path, [source[name] for name in sorted(imported)])
-    if imported or missing & existing:
+    if missing & existing:
         texture_sets.load_library(scene)
-    for name in sorted(missing - existing - source.keys()):
+    for name in sorted(needed):
         starter_material(scene, name)
 
 
-def build(scene, part, to_blender):
+def build(mesh, part, to_blender, material_for):
     vertices, faces, indices = [], [], {}
     center = to_blender(part.pivot)
     for tri in part.triangles:
@@ -117,7 +122,6 @@ def build(scene, part, to_blender):
                 vertices.append(to_blender(pos) - center)
             face.append(indices[pos])
         faces.append(face)
-    mesh = bpy.data.meshes.new(part.name)
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
     uv = mesh.uv_layers.new(name='MC UV')
@@ -125,11 +129,11 @@ def build(scene, part, to_blender):
     for face, tri in zip(mesh.polygons, part.triangles):
         if tri.material not in slots:
             slots[tri.material] = len(slots)
-            mesh.materials.append(materials.ensure_set_material(records.set_by_name(scene, tri.material)))
+            mesh.materials.append(material_for(tri.material))
         face.material_index = slots[tri.material]
         for index, v in zip(face.loop_indices, tri.corners):
             uv.data[index].uv = (v[3], 1 - v[4])
-    return mesh, center
+    return center
 
 
 def extract(scene, root, obj, graph, to_game):

@@ -1,28 +1,22 @@
 """Run in a fresh Blender background process. All writes are inside a new temporary project."""
 import argparse
 import os
-from pathlib import Path
-import subprocess
 import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 import bpy
-import bmesh
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.build_examples import addon, assets, build_scene, models, prepare, texture_sets
-from mc_pbr_manager.domain import records
-from mc_pbr_manager.storage import db
-from mc_pbr_manager.studio import mesh_uv, preview
+from mc_pbr_manager.domain import models, records, texture_sets
+from mc_pbr_manager.studio import assets, mesh_uv, preview
 from mc_pbr_manager.ui.models import _action
+from scripts.build_examples import build_scene, close, prepare
+from tests.blender_png import check_png
+from tests.blender_publication import check_publication, part
 
 check = TestCase()
-
-
-def part(root, role, name=None):
-    return next(o for o in assets.members(root) if o.mc_model.role == role
-                and (name is None or o.mc_model.part_id == name))
 
 
 def check_placements(context, roots):
@@ -107,6 +101,8 @@ def check_torch(context, root):
 
 
 def check_paint(context, cutter):
+    import bmesh
+
     scene = context.scene
     blade = part(cutter, 'PART', 'blade')
     assets.activate(context, blade)
@@ -146,6 +142,7 @@ def check_paint(context, cutter):
 
 def exercise(context, folder, catalog, game):
     scene = context.scene
+    check_png(folder)
     check.assertEqual(len(scene.mc_model_states), len(catalog))
     check.assertFalse(scene.objects[:])
     build_scene(context, catalog)
@@ -176,31 +173,10 @@ def exercise(context, folder, catalog, game):
     scene = context.scene
     roots = {r.mc_model.key: r for r in assets.roots(scene)}
     after = {k: assets.export_model(context, r) for k, r in roots.items()}
-    check.assertEqual(models.encode(before), models.encode(after))
+    check.assertEqual(before, after)
     check.assertEqual(Path(records.library_db_abs(scene)), folder / 'library.sqlite')
-    # Only the experimental cutter borrows a block ID, inside the temporary project.
-    part(roots['furnace'], 'LIGHT').data.energy = 57.
-    for key, temporary_id in [('furnace', 'furnace'), ('stonecutter', 'obsidian'), ('torch', 'torch'),
-                              ('stone_slab', 'stone_slab'), ('door', 'door'), ('bench', 'bench')]:
-        root = roots[key]
-        root.mc_model.key = temporary_id
-        assets.activate(context, root)
-        check.assertEqual(bpy.ops.mc_pbr.model(action='PUBLISH'), {'FINISHED'})
-    path = assets.model_path(scene)
-    subprocess.run([game, 'models', path], check=True)
-    changed = models.read(path)
-    check.assertEqual({k for k in changed if changed[k] != catalog[k]}, {'obsidian', 'furnace'})
-    names = {r['name'] for r in db.load_library_materials(records.game_db_abs(scene))}
-    check.assertLessEqual(models.material_names(changed), names)
-    with check.assertRaises(ValueError):
-        _action(context, 'PUBLISH_ALL')
-    check.assertEqual(models.read(path), changed)
+    check_publication(context, folder, roots, game)
     assets.activate(context, roots[torch])
-    shift = tuple(roots[torch].mc_model.shift)
-    roots[torch].mc_model.shift = (16, 0, 0)
-    with check.assertRaisesRegex(ValueError, '放置变换'):
-        _action(context, 'CHECK')
-    roots[torch].mc_model.shift = shift
     _action(context, 'CHECK')
     check_torch(context, roots[torch])
     check_paint(context, roots['stonecutter'])
@@ -254,7 +230,7 @@ def main(argv):
         try:
             exercise(bpy.context, folder, catalog, game)
         finally:
-            addon.unregister()
+            close()
             os.chdir(previous)
 
 

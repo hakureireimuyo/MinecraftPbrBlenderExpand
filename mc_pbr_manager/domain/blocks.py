@@ -1,13 +1,14 @@
 """Roster-only block bindings and direct publishing to the game SQLite resource database."""
 from __future__ import annotations
 
+import sqlite3
 import traceback
 
 import bpy
 
-from ..storage import db
-from ..studio.preview import apply_active_set, apply_block_preview, focus_set_by_name
+from ..storage import db, pack
 from ..studio.assets import refresh_slots
+from ..studio.preview import apply_active_set, apply_block_preview, focus_set_by_name
 from .records import (
     FACE_SLOTS,
     active_block,
@@ -83,7 +84,7 @@ def clear_session():
     _DRAFT_BASELINES.clear()
 
 
-def save_draft_roster(scene) -> None:
+def save_draft_roster(scene, *, strict=False) -> None:
     if _ROSTER_GUARD or scene is None or len(scene.mc_pbr_blocks) == 0:
         return
     try:
@@ -96,6 +97,8 @@ def save_draft_roster(scene) -> None:
                 baseline[b["id"]] = b
                 refresh_slots(scene, b["id"])
     except Exception:
+        if strict:
+            raise
         traceback.print_exc()
 
 
@@ -129,7 +132,11 @@ def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
     load_states(scene)
     game_path = game_db_abs(scene)
     lib_path = library_db_abs(scene)
-    ok, err, entries = db.load_merged_roster(game_path, lib_path, prefer_game=prefer_game)
+    try:
+        entries, _ = pack.roster(game_path, lib_path, prefer_game=prefer_game)
+    except (ValueError, sqlite3.Error, OSError) as exc:
+        scene.mc_pbr_status = str(exc)
+        return False, str(exc)
 
     current = active_block(scene)
     prev_id = block_id_of(current)
@@ -138,22 +145,21 @@ def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
     try:
         scene.mc_pbr_blocks.clear()
         selected = 0
-        if ok:
-            for entry in entries:
-                b = scene.mc_pbr_blocks.add()
-                bid = entry["id"]
-                b.block_id = bid
-                b.name = bid
-                b.translucent = bool(entry.get("translucent", False))
-                b.show_faces = entry["mode"] == "faces"
-                b.all_set = entry["all"]
-                faces = entry["faces"]
-                for face in FACE_SLOTS:
-                    setattr(b, f"{face}_set", faces.get(face, ""))
-                validate_block_translucency(scene, b)
-                recompute_block_resolution(scene, b)
-                if bid == prev_id:
-                    selected = len(scene.mc_pbr_blocks) - 1
+        for entry in entries:
+            b = scene.mc_pbr_blocks.add()
+            bid = entry["id"]
+            b.block_id = bid
+            b.name = bid
+            b.translucent = bool(entry.get("translucent", False))
+            b.show_faces = entry["mode"] == "faces"
+            b.all_set = entry["all"]
+            faces = entry["faces"]
+            for face in FACE_SLOTS:
+                setattr(b, f"{face}_set", faces.get(face, ""))
+            validate_block_translucency(scene, b)
+            recompute_block_resolution(scene, b)
+            if bid == prev_id:
+                selected = len(scene.mc_pbr_blocks) - 1
         scene.mc_pbr_active_block_index = (
             min(selected, len(scene.mc_pbr_blocks) - 1) if len(scene.mc_pbr_blocks) > 0 else 0
         )
@@ -163,10 +169,6 @@ def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
     _DRAFT_BASELINES[scene.session_uid, lib_path] = {b["id"]: b for b in _scene_blocks_payload(scene)}
     refresh_slots(scene)
     apply_block_preview(scene)
-    if not ok:
-        scene.mc_pbr_status = err
-        return False, err
-
     bound = sum(1 for b in scene.mc_pbr_blocks if is_block_bound(b))
     msg = f"已从游戏资源库加载 {len(scene.mc_pbr_blocks)} 个方块（已配对 {bound}）"
     scene.mc_pbr_status = msg
@@ -174,27 +176,13 @@ def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
 
 
 def publish_game_db(scene) -> tuple[bool, str]:
-    """Flush in-memory textures to `library.sqlite` and atomically publish bound materials to `materials.sqlite`."""
-    from .texture_sets import save_library
+    from .publication import publish_materials
 
-    if scene is None:
-        return False, "没有活动场景"
-    save_library(scene)
-    save_draft_roster(scene)
-    path, game = library_db_abs(scene), game_db_abs(scene)
-    ok, error, merged = db.load_merged_roster(game, path)
-    if not ok:
-        return False, error
-    from ..studio.assets import root_of
-    names = {slot.material for obj in scene.objects if obj.mc_model.role == 'PART'
-             and root_of(obj) and root_of(obj).mc_model.kind == 'MESH' for slot in obj.material_slots if slot.material}
-    used = {item.name for item in scene.mc_pbr_sets if item.material in names}
-    ok, msg = db.publish_to_game_db(path, game, merged, mesh_materials=used, from_drafts=True)
+    save_draft_roster(scene, strict=True)
+    msg = publish_materials(scene)
+    load_roster(scene, prefer_game=True)
     scene.mc_pbr_status = msg
-    if ok:
-        load_roster(scene, prefer_game=True)
-        scene.mc_pbr_status = msg
-    return ok, msg
+    return True, msg
 
 
 def validate_block_translucency(scene, block) -> bool:
