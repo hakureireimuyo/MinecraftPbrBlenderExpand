@@ -8,7 +8,13 @@ import bpy
 
 from ..storage import db, pack
 from ..studio.assets import refresh_slots
-from ..studio.preview import apply_active_set, apply_block_preview, focus_set_by_name
+from ..studio.preview import (
+    apply_active_set,
+    apply_block_preview,
+    focus_set_by_name,
+    on_active_block_changed,
+    restoring_selection,
+)
 from .records import (
     FACE_SLOTS,
     active_block,
@@ -160,15 +166,17 @@ def load_roster(scene, *, prefer_game: bool = False) -> tuple[bool, str]:
             recompute_block_resolution(scene, b)
             if bid == prev_id:
                 selected = len(scene.mc_pbr_blocks) - 1
-        scene.mc_pbr_active_block_index = (
-            min(selected, len(scene.mc_pbr_blocks) - 1) if len(scene.mc_pbr_blocks) > 0 else 0
-        )
+        with restoring_selection():
+            scene.mc_pbr_active_block_index = selected
     finally:
         _ROSTER_GUARD = False
 
     _DRAFT_BASELINES[scene.session_uid, lib_path] = {b["id"]: b for b in _scene_blocks_payload(scene)}
     refresh_slots(scene)
-    apply_block_preview(scene)
+    if scene.mc_pbr_preview_target == "BLOCK":
+        on_active_block_changed(scene)
+    else:
+        apply_block_preview(scene)
     bound = sum(1 for b in scene.mc_pbr_blocks if is_block_bound(b))
     msg = f"已从游戏资源库加载 {len(scene.mc_pbr_blocks)} 个方块（已配对 {bound}）"
     scene.mc_pbr_status = msg

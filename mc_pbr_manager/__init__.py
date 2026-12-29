@@ -9,7 +9,7 @@ import traceback
 bl_info = {
     "name": "MC PBR Model and Texture Manager",
     "author": "siwei",
-    "version": (6, 0, 0),
+    "version": (6, 0, 1),
     "blender": (5, 1, 0),
     "location": "3D View > Sidebar > MC PBR 或 Window > MC PBR 工作台",
     "description": "Blender-native block models, instances, editable shapes, bound lights and nine-channel PBR painting",

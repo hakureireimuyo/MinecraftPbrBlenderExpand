@@ -12,7 +12,7 @@ from ..domain.texture_sets import clear_session, ensure_current_set, save_all_li
 from ..studio import relief
 from ..studio.preview import apply_active_set
 from ..studio.stage import upgrade_stack_layout
-from ..ui import palette
+from ..ui import models, palette
 
 _HANDLERS_REGISTERED = False
 
@@ -48,6 +48,8 @@ def _on_load_post(*args):
         except Exception:
             traceback.print_exc()
     try:
+        # The saved object can differ from the material chosen in the paint list.
+        models.follow_active(remember_only=True)
         relief.cleanup_unused_tiles()
     except Exception:
         traceback.print_exc()

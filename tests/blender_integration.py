@@ -13,6 +13,7 @@ from mc_pbr_manager.domain import models, records, texture_sets
 from mc_pbr_manager.studio import assets, mesh_uv, preview
 from mc_pbr_manager.ui.models import _action
 from scripts.build_examples import build_scene, close, prepare
+from tests.blender_paint import check_paint_roundtrip
 from tests.blender_png import check_png
 from tests.blender_publication import check_publication, part
 
@@ -167,9 +168,7 @@ def exercise(context, folder, catalog, game):
     check.assertEqual(before['stone'].kind, 'CUBE')
     check.assertTrue(before['furnace'].nodes[0].triangles)
     check.assertEqual(len(before['stonecutter'].selection), 2)
-    project = str(folder / 'study.blend')
-    bpy.ops.wm.save_as_mainfile(filepath=project)
-    bpy.ops.wm.open_mainfile(filepath=project)
+    check_paint_roundtrip(context, folder / 'study.blend')
     scene = context.scene
     roots = {r.mc_model.key: r for r in assets.roots(scene)}
     after = {k: assets.export_model(context, r) for k, r in roots.items()}

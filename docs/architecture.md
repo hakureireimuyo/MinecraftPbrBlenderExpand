@@ -34,6 +34,7 @@ domain/  (channels, records, texture_sets, blocks, models, publication)
 
 ### 1. 内存绘制与增量刷盘
 
+- `studio/preview.py` 区分用户选材和恢复列表索引。重载母库与名单时用 `restoring_selection()` 暂停选择回调，再按预览目标同步材质、活动纹理节点和画布。`storage/handlers.py` 在加载完成后记住当前对象及槽位，避免 `ui/models.py` 的首次轮询覆盖保存的绘制目标。
 - 每个启用的通道对应一张内存 `bpy.types.Image`（`filepath = ""`，开启 `use_fake_user`），颜色通道使用 `sRGB`，其余物理数据通道统一使用 `Non-Color`。
 - `ui/palette.py` 的后台非模态定时器（避开正在进行的笔刷模态操作）在检测到 `image.is_dirty` 时：
   1. 自动对比像素指纹，将 `Color` 画布上新增的像素艺术笔触（单次 1～8 种新颜色）记入已用色板；

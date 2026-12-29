@@ -21,7 +21,7 @@ from ..storage.images import (
     write_pixels,
 )
 from ..studio.materials import build_set_material
-from ..studio.preview import apply_active_set, apply_block_preview, apply_channel
+from ..studio.preview import apply_active_set, apply_block_preview, apply_channel, restoring_selection
 from ..ui import palette
 from . import channels
 from .records import (
@@ -200,14 +200,11 @@ def load_library(scene) -> int:
             build_set_material(item, force=True)
             palette.prime_canvas_baseline(item.albedo)
 
-        if len(scene.mc_pbr_sets) > 0:
-            idx = next(
+        with restoring_selection():
+            scene.mc_pbr_active_index = next(
                 (i for i, s in enumerate(scene.mc_pbr_sets) if s.name == prev_name),
                 0,
             )
-            scene.mc_pbr_active_index = idx
-        else:
-            scene.mc_pbr_active_index = 0
     finally:
         _SUPPRESS_CALLBACKS = False
 
@@ -223,6 +220,7 @@ def load_library(scene) -> int:
     from ..studio.assets import refresh_slots
     refresh_slots(scene)
     apply_active_set(scene)
+    apply_channel(scene)
     return len(scene.mc_pbr_sets)
 
 

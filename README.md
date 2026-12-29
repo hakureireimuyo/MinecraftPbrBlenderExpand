@@ -1,4 +1,4 @@
-# MC PBR Model and Texture Manager 6.0
+# MC PBR Model and Texture Manager 6.0.1
 
 在 Blender 5.1+ 中同时编辑多个模型、摆放实例、绘制九通道 PBR 材质，并绑定交互框和点光源。每个方块 ID 只制作一个模型。游戏负责记录每次放置的朝向、挂法和开关状态。
 
@@ -8,6 +8,8 @@
 2. 在 3D 视图按 `N` 打开「MC PBR」。将「v2 游戏包」指向新包，「内置 GLB 目录」指向游戏的 `crates/mc-content/models/`。刷新名单，载入方块或从模板开始。每个 ID 只建一个定义，用集合实例预览不同朝向。
 3. 默认立方体边长 2 BU，对应游戏一格，使用六面配对。其他方块使用网格、活动 UV 和原生材质槽。分别编辑碰撞和选取，显式绑定点光源。保存 `.blend` 和 `library.sqlite` 不会发布。
 4. 「发布材质」更新本地配对及引用的贴图；「发布当前定义」或「发布场景定义」更新模型及 UV 材质。每次操作把整批标准原件写入同一个事务，调用游戏校验后才提交。运行 `minecraft pack check --combine work/materials.sqlite` 复核，指定 `MC_RESOURCE_PACK` 后重启游戏。
+
+**使用配套工程：** 安装插件 ZIP 后，另行解压工程 ZIP。打开 `examples/examples.blend` 或 `blocks/blocks.blend`，保留各自目录里的母库、模型和游戏包，不必重新创建名单。换机器后需要重新指定游戏校验程序。画布切换和恢复规则见[绘制工作流](docs/workflow.md)。
 
 **从 5.1 升级：** 先备份旧工程、母库和游戏库。在工程副本上使用配套的 `library.sqlite`，另建 v2 游戏包并核对配对后重新发布。6.0 不读写旧 MCMD 文件或 v1 游戏包，不要改版本号或用游戏包替代母库。没有对应母库时，标准 PNG 不足以恢复原始绘制开关和标量画布。栅栏、切石机为未注册草稿，骨架与实体专用框留在 `.blend`。
 
@@ -58,6 +60,7 @@ MinecraftPbrBlenderExpand/
 │   └── package.py               # AST 静态导入校验与纯净 Blender 插件 ZIP 打包脚本
 ├── tests/
 │   ├── blender_integration.py    # Blender 与真实游戏可执行文件联调
+│   ├── blender_paint.py          # 画布切换、重开工程、发布及 ORM 像素回读
 │   ├── blender_png.py / blender_publication.py # 真实 PNG 读回、模型发布和失败保护
 │   ├── test_models.py / test_pack.py # 建模约束、名单与 SQLite 事务
 │   └── test_storage_and_domain.py # 纯 Python 单元测试（包结构、SQLite 协议、半透明拦截、体素几何）
@@ -115,7 +118,7 @@ blender -b --factory-startup --python-exit-code 1 --python scripts/build_example
 blender -b --factory-startup --python-exit-code 1 --python tests/blender_integration.py -- --game "$GAME" --models "$MODELS"
 ```
 
-已用 Blender 5.1.2 的后台 `bpy` 验证。使用该环境时可直接运行 `python tests/blender_integration.py --game "$GAME" --models "$MODELS"`，生成工程同理。后台脚本只在新目录运行；不会调用桌面会话中的插件偏好设置。
+使用 Blender 5.1.2 的 `bpy` 环境时可直接运行 `python tests/blender_integration.py --game "$GAME" --models "$MODELS"`，生成工程同理。后台脚本只在新目录运行；不会调用桌面会话中的插件偏好设置。联调会检查画布、活动纹理节点和预览是否一致，保存重开后发布，再从游戏包回读粗糙度像素。后台测试不覆盖桌面窗口事件；桌面验证需另用安装包和工程副本，手动检查笔刷与预览手感。
 
 `examples.blend` 含镂空炉膛、切石机、双格门、长凳、栅栏、火把、整块和半砖，`drafts/` 有 8 个草稿，仅 6 个已注册模型发布。`blocks.blend` 含全部 36 个可制作定义。每个工程连同 `library.sqlite`、`assets/models/` 和 `assets/pbr/materials.sqlite` 一起移动。构建会回读发布结果，核对三角形、绕序、逐角 UV、材质、轴心、交互框和灯；重新编码的 GLB 不要求字节相同。
 

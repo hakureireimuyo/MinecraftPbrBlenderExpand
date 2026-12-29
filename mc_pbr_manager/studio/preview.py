@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import traceback
+from contextlib import contextmanager
 
 import bpy
 
@@ -22,6 +23,18 @@ from .materials import build_set_material, ensure_set_material, missing_material
 from .stage import face_plane, preview_cube, stack_object
 
 _UPDATE_GUARD = False
+
+
+@contextmanager
+def restoring_selection():
+    """Restoring an RNA list index is not a user click on that row."""
+    global _UPDATE_GUARD
+    previous = _UPDATE_GUARD
+    _UPDATE_GUARD = True
+    try:
+        yield
+    finally:
+        _UPDATE_GUARD = previous
 
 
 def apply_cube_material(item):
@@ -174,9 +187,13 @@ def apply_channel(scene, set_editor: bool = True):
     item = active_set(scene)
     if item is None:
         return False
-    if not channel_enabled(item, active_channel_key(scene)):
-        return False
-    image = getattr(item, active_channel_key(scene), None)
+    key = active_channel_key(scene)
+    if not channel_enabled(item, key) or getattr(item, key, None) is None:
+        # Never leave the previous material's paintable image under the new label.
+        key = "albedo"
+        with restoring_selection():
+            scene.mc_pbr_active_channel = key
+    image = getattr(item, key, None)
     if image is None:
         return False
     material = item.material
@@ -186,14 +203,14 @@ def apply_channel(scene, set_editor: bool = True):
         if node is None:
             # Height and painted normals can both be enabled while only one feeds the shader.
             node = nodes.new('ShaderNodeTexImage')
-            node.name = 'MC_Paint_' + active_channel_key(scene)
+            node.name = 'MC_Paint_' + key
             node.location = (-1500, -3200)
             node.image = image
             node.interpolation = 'Closest'
         if node:
             nodes.active = node
             node.select = True
-    if set_editor:
+    if set_editor and scene == bpy.context.scene:
         return set_image_editor(image)
     return False
 
@@ -201,65 +218,57 @@ def apply_channel(scene, set_editor: bool = True):
 def paint_channel(scene, key: str) -> bool:
     if key not in channels.CHANNEL_KEYS:
         return False
-    scene.mc_pbr_active_channel = key
+    with restoring_selection():
+        scene.mc_pbr_active_channel = key
     return apply_channel(scene, set_editor=True)
 
 
+def _select_material(scene, preview_target=None):
+    if preview_target is None:
+        active = active_set(scene)
+        block = active_block(scene)
+        preview_target = "BLOCK" if active and block_uses_set(block, active.name) else "SET"
+    scene.mc_pbr_preview_target = preview_target
+    apply_active_set(scene)
+    apply_channel(scene)
+
+
 def focus_set_by_name(scene, set_name: str, *, preview_target: str | None = None) -> bool:
-    global _UPDATE_GUARD
     if scene is None or not set_name:
         return False
     idx = next((i for i, s in enumerate(scene.mc_pbr_sets) if s.name == set_name), -1)
     if idx < 0:
         return False
-    prev_guard = _UPDATE_GUARD
-    _UPDATE_GUARD = True
-    try:
+    with restoring_selection():
         if int(scene.mc_pbr_active_index) != idx:
             scene.mc_pbr_active_index = idx
-        if preview_target in {"BLOCK", "SET"}:
-            scene.mc_pbr_preview_target = preview_target
-        apply_active_set(scene)
-        apply_channel(scene, set_editor=True)
-    finally:
-        _UPDATE_GUARD = prev_guard
+        _select_material(scene, preview_target)
     return True
 
 
 def on_active_index_changed(scene):
-    global _UPDATE_GUARD
     if _UPDATE_GUARD:
         return
-    _UPDATE_GUARD = True
     try:
-        active = active_set(scene)
-        block = active_block(scene)
-        if active is not None and block is not None and block_uses_set(block, active.name):
-            scene.mc_pbr_preview_target = "BLOCK"
-        else:
-            scene.mc_pbr_preview_target = "SET"
-        apply_active_set(scene)
-        apply_channel(scene, set_editor=True)
+        with restoring_selection():
+            _select_material(scene)
     except Exception:
         traceback.print_exc()
-    finally:
-        _UPDATE_GUARD = False
 
 
 def on_active_channel_changed(scene):
-    global _UPDATE_GUARD
     if _UPDATE_GUARD:
         return
-    _UPDATE_GUARD = True
     try:
-        apply_channel(scene, set_editor=True)
+        with restoring_selection():
+            apply_channel(scene)
     except Exception:
         traceback.print_exc()
-    finally:
-        _UPDATE_GUARD = False
 
 
 def on_active_block_changed(scene):
+    if _UPDATE_GUARD:
+        return
     try:
         scene.mc_pbr_preview_target = "BLOCK"
         block = active_block(scene)

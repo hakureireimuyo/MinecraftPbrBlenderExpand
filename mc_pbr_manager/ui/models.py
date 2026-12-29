@@ -374,7 +374,7 @@ class MCPBR_PT_scene_materials(MCModelPanel, bpy.types.Panel):
 _last_active = None
 
 
-def follow_active():
+def follow_active(*, remember_only=False):
     global _last_active
     context = bpy.context
     scene = context.scene
@@ -390,6 +390,8 @@ def follow_active():
     if identity == _last_active:
         return
     _last_active = identity
+    if remember_only:
+        return
     root = assets.root_of(obj)
     if root and root != scene.mc_model_root:
         scene.mc_model_root = root
